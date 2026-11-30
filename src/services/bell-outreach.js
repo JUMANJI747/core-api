@@ -23,13 +23,13 @@
  * BELL_OUTREACH_DRY_RUN=1 wypisuje paczkę zamiast ją wysłać.
  *
  * Wzorce prośby o wypis (wykryjWypis) i cięcie cytatu (czescWlasnaMaila)
- * są w inbox-poller.js — poller WSTRZYKUJE je przy wywołaniu, bo require
- * pollera uruchamia polling (startPolling na końcu modułu). Tu są tylko
- * wzorce, których poller nie ma: odmowa, zainteresowanie, autoresponder,
- * odbicie. */
+ * są od 30.11.2026 w services/tresc-maila.js (wspólne z pollerem; poller nadal
+ * je wstrzykuje, a bez wstrzyknięcia — np. backfill — bierzemy je stamtąd).
+ * Tu są tylko wzorce odmowy, zainteresowania, autorespondera i odbicia. */
 
 const { fetchWithTimeout } = require('../http');
 const { jestRozgrzewaniem } = require('./rozgrzewanie');
+const trescMaila = require('./tresc-maila');
 
 const RODZAJE = ['nie_zainteresowany', 'wypisz', 'zainteresowany', 'odpowiedz', 'autoresponder', 'odbicie'];
 const URL_DOMYSLNY = 'https://bell-mailing-system-production.up.railway.app';
@@ -60,11 +60,9 @@ const MAX_DLUGOSC_ODMOWY = 400;
 // Zainteresowanie: katalog, ceny, próbki, oferta, rozmowa, zamówienie.
 const ZAINTERESOWANIE_RE = /katalog|catalog|preisliste|price\s*list|prezzi|listino|tarif|\bpreise?\b|\bprices?\b|\bprix\b|muster|sample|(é|e)chantillon|campion|angebot|offerta|\boffre\b|\bbestell|\border\b|ordin(e|are|azione)|\bcommande|interessiert|interessat[io]|intéressée?s?\b|interested|\btermin\b|\bcall\b|anrufen|r(ü|u)ckruf|meeting|gespr(ä|a)ch|\bappel|telefon|zusenden|schicken sie|send (us|me)|envoyez|inviat(e|emi)|h(ä|a)tten? (wir )?gerne|w(ü|u)rden? (wir )?gerne/i;
 
-// Prosty zapasowy wycinek własnej treści (bez cytatu) — gdy poller nie wstrzyknął swojego.
+// Własna treść (bez cytatu), gdy poller nie wstrzyknął swojej — ta sama reguła (tresc-maila.js).
 function wytnijCytat(bodyText) {
-  const body = String(bodyText || '');
-  const cut = body.search(/(^|\n)\s*(>|von:|from:|de:|da:|od:|-{3,}\s*(original|urspr(ü|u)ngliche|mensaje original|message d'origine|wiadomość oryginalna)|am\s.{3,60}\sschrieb|on\s.{3,80}\swrote|le\s.{3,80}\sa\s(é|e)crit|il\s.{3,80}\sha\sscritto|el\s.{3,80}\sescribi|w\sdniu\s.{3,80}\snapisa)/i);
-  return (cut >= 0 ? body.slice(0, cut) : body).slice(0, 1200);
+  return trescMaila.czescWlasnaMaila({ bodyText });
 }
 
 function wyciagnijAdresOdbity(m) {
@@ -114,7 +112,7 @@ function rodzajBellOutreach(m, opcje = {}) {
   // Zainteresowanie liczymy po wycięciu odmowy — „pas intéressés" czy
   // „non siamo interessati" zawierają słowo zainteresowania, ale nim nie są.
   const zainteresowanie = ZAINTERESOWANIE_RE.exec(wlasna.replace(new RegExp(ODMOWA_RE.source, 'gi'), ' '));
-  const wypis = typeof m.wypis === 'string' && m.wypis ? m.wypis : (opcje.wykryjWypis ? opcje.wykryjWypis(m) : null);
+  const wypis = typeof m.wypis === 'string' && m.wypis ? m.wypis : (opcje.wykryjWypis || trescMaila.wykryjWypis)(m);
 
   if (odmowa && krotka && !wlasna.includes('?') && !zainteresowanie) {
     return { rodzaj: 'nie_zainteresowany', adresOdbity: null, regula: `odmowa:${odmowa[0].slice(0, 40)}` };

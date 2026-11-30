@@ -8,6 +8,8 @@ const prisma = require('./db');
 const { sendTelegram, sendTelegramPhoto } = require('./telegram-utils');
 const bellOutreach = require('./services/bell-outreach');
 const rozgrzewanie = require('./services/rozgrzewanie');
+// Własna część maila, tekst dla modelu, obrazki z podpisu i wzorce wypisu (30.11.2026).
+const { czescWlasnaMaila, wykryjWypis, tekstDlaAi, obrazekZPodpisu } = require('./services/tresc-maila');
 const { parseOrderWithLLM } = require('./order-llm-parser');
 const { fetchWithTimeout } = require('./http');
 const { verifyVat } = require('./vies');
@@ -341,39 +343,10 @@ async function czyOdrzucicTwardo(mail, inbox, powod) {
  * Wykrywamy deterministycznie, w NIEcytowanej części maila (bez „>" i bez
  * tego, co pod „Von:/From:/Am … schrieb/El … escribió/Le … a écrit"),
  * w językach naszych kampanii. Trafienie = CLIENT_REPLY z tagiem `wypis`,
- * Telegram z nagłówkiem 🚫 WYPIS Z MAILINGU, push, zadanie w kalendarzu. */
-const WZORCE_WYPISU = [
-  /unsubscrib/i, /\bopt[ -]?out\b/i, /\b(remove|take|delete)\s+(me|us|our\s+\w+)\s+(from|off)\b/i, /\bstop\s+(sending|emailing|contacting)/i, /\bdo\s+not\s+(contact|email)\s+(me|us)/i, /\bno\s+(more|further)\s+(e-?mails|messages)/i,
-  /abmelden|abbestellen|austragen/i, /l(ö|oe)sch(t|en)\b.{0,40}\b(kontakt|adresse|uns)/i, /\b(aus|von)\s+(eurer|ihrer|der|eure|ihre)\s+(liste|verteiler)/i, /keine\s+(weiteren\s+)?(e-?mails|mails|werbung|nachrichten|newsletter)/i, /nicht\s+mehr\s+(kontaktieren|anschreiben|schreiben|zusenden|senden)/i, /\bkein\s+interesse\b/i,
-  /wypisz|wypisa|usu(ń|n)\s+(mnie|nas|nasz)/i, /prosz(ę|e)\s+(nie|o\s+nie)\s+(wysy|pisa)/i,
-  /d(é|e)sabonn|d(é|e)sinscri/i, /ne\s+plus\s+(recevoir|m'envoyer|nous\s+envoyer)/i, /(retirez|supprimez|enlevez)[- ]?(moi|nous|notre)/i,
-  /darse\s+de\s+baja|dar(me|nos|se)\s+de\s+baja|baja\s+de\s+(la\s+)?lista/i, /no\s+(deseo|quiero|queremos|deseamos)\s+recibir/i, /dejen?\s+de\s+(enviar|mandar)/i, /elim(í|i)n(e|en|ar)(me|nos)/i,
-  /rimuov|cancellat(e|emi|eci)|disiscri/i, /non\s+(voglio|vogliamo)\s+(più\s+)?ricevere/i,
-  /uitschrijven|afmelden/i, /geen\s+(e-?mails|mails|berichten)\s+meer/i,
-  /cancelar\s+(a\s+)?(subscri|inscri)|remover?\s+(o\s+)?(meu|nosso)\s+(e-?mail|contacto)/i,
-];
-// Tylko to, co napisał nadawca — bez cytatu naszego maila pod spodem.
-function czescWlasnaMaila(mail) {
-  const body = String(mail.bodyText || '');
-  const cut = body.search(/(^|\n)\s*(>|von:|from:|de:|da:|od:|-{3,}\s*(original|ursprüngliche|urspruengliche|mensaje original|message d'origine|wiadomość oryginalna)|am\s.{3,60}\sschrieb|op\s.{3,60}\sschreef|el\s.{3,80}\sescribi|le\s.{3,80}\sa\s(é|e)crit|on\s.{3,80}\swrote|il\s.{3,80}\sha\sscritto|w\sdniu\s.{3,80}\snapisa)/i);
-  return (cut >= 0 ? body.slice(0, cut) : body).slice(0, 1200);
-}
-/* Tylko to, co może być ludzką prośbą: ODPOWIEDŹ (Re:/AW:/inReplyTo) albo
- * krótki mail (≤400 zn. własnej treści). Długa ankieta Cegid z „darse de
- * baja" w stopce to nie wypis (fałszywy alarm 13.10.2026). Masówka
- * (List-Unsubscribe, noreply@/newsletter@/marketing@) nigdy. */
-const NADAWCA_MASOWKI = /^(no-?reply|noreply|newsletter|news|marketing|mailer|notification|notifications|bounce|alerts?)[@._-]/i;
-function wykryjWypis(mail) {
-  if (mail.listUnsubscribe) return null;
-  if (NADAWCA_MASOWKI.test(String(mail.fromEmail || ''))) return null;
-  const subject = String(mail.subject || '');
-  const wlasna = czescWlasnaMaila(mail);
-  const jestOdpowiedzia = !!mail.inReplyTo || /^\s*(re|aw|odp|sv|antw|ref|r|fwd?|wg)\s*:/i.test(subject);
-  if (!jestOdpowiedzia && wlasna.trim().length > 400) return null;
-  const tekst = `${subject}\n${wlasna}`;
-  const hit = WZORCE_WYPISU.find(re => re.test(tekst));
-  return hit ? String(hit) : null;
-}
+ * Telegram z nagłówkiem 🚫 WYPIS Z MAILINGU, push, zadanie w kalendarzu.
+ *
+ * Wzorce (`wykryjWypis`) i cięcie cytatu (`czescWlasnaMaila`) są od 30.11.2026
+ * w services/tresc-maila.js — wspólne z Bell Outreach i testowalne bez pollera. */
 /* Odpowiedź na NASZ mail (cytuje surfstickbell w treści i jest odpowiedzią)
  * nie jest spamem, choćby model tak orzekł — np. partner komisowy przysyła
  * podsumowanie sprzedaży w odpowiedzi na nasz mailing. Nie dotyczy
@@ -814,7 +787,9 @@ async function classifyWithAI(mail) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not set');
 
-  let bodyForAi = mail.bodyText || '';
+  // Odpowiedź: tylko to, co napisał nadawca — bez naszego zacytowanego maila
+  // (30.11.2026, KS-Sport AG: model tłumaczył nasz mailing zamiast odpowiedzi).
+  let bodyForAi = tekstDlaAi(mail);
   bodyForAi = stripLinks(bodyForAi);
   bodyForAi = bodyForAi.slice(0, 800);
 
@@ -1506,7 +1481,7 @@ async function processAccount(account) {
           classification = {
             category: 'CLIENT_REPLY', country: 'UNKNOWN', language: 'unknown',
             subject_pl: mail.subject || '(bez tematu)',
-            summary_pl: String(mail.bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 600) || '(pusta treść — sprawdź załączniki)',
+            summary_pl: String(tekstDlaAi(mail)).replace(/\s+/g, ' ').trim().slice(0, 600) || '(pusta treść — sprawdź załączniki)',
             vat_numbers: [],
           };
           await alarmAiPadlo(inbox, aiPadlo);
@@ -1518,11 +1493,13 @@ async function processAccount(account) {
 
         // Fallback tlumaczenia: czasem Haiku oddaje summary_pl w oryginalnym
         // jezyku (np. krotkie FR "Bonne réception"). Wykryj i przetlumacz na PL.
+        // Tak samo jak klasyfikator: przy odpowiedzi tylko część nadawcy.
         let summaryPlOut = summary_pl;
-        if (!aiPadlo && language && String(language).toLowerCase() !== 'pl' && looksUntranslated(summary_pl, mail.bodyText)) {
+        const tekstAi = tekstDlaAi(mail);
+        if (!aiPadlo && language && String(language).toLowerCase() !== 'pl' && looksUntranslated(summary_pl, tekstAi)) {
           try {
-            const retrans = await translateToPl(mail.bodyText);
-            if (retrans && !looksUntranslated(retrans, mail.bodyText)) {
+            const retrans = await translateToPl(tekstAi);
+            if (retrans && !looksUntranslated(retrans, tekstAi)) {
               summaryPlOut = retrans;
               console.log(`[inbox-poller] ${inbox}: summary_pl docelowo przetlumaczony (model oddal ${language})`);
             }
@@ -1769,6 +1746,8 @@ async function processAccount(account) {
         if (mail.attachments && mail.attachments.length > 0) {
           const dbAttachments = await prisma.emailAttachment.findMany({ where: { emailId: savedEmail.id } });
           for (const att of dbAttachments) {
+            // Logo / ikonki z podpisu (~WRD0000.jpg, image001.png) — nie wymieniamy na Telegramie.
+            if (obrazekZPodpisu(att, mail.bodyHtml)) continue;
             const parsed = await parseAttachmentContent(att);
             if (!parsed) continue;
             const sizeKB = Math.round((parsed.size || 0) / 1024);
@@ -1945,8 +1924,8 @@ async function processAccount(account) {
             console.error('[inbox-poller] memory save error:', memErr.message);
           }
 
-          // Forward image attachments to Telegram
-          const imageAttachments = mail.attachments.filter(a => a.contentType && a.contentType.startsWith('image/'));
+          // Forward image attachments to Telegram — bez obrazków z podpisu (30.11.2026).
+          const imageAttachments = mail.attachments.filter(a => a.contentType && a.contentType.startsWith('image/') && !obrazekZPodpisu(a, mail.bodyHtml));
           for (const img of imageAttachments) {
             if (img.buffer) {
               try {
