@@ -698,6 +698,14 @@ router.post('/emails/bulk-action', async (req, res) => {
 // Grupowanie spojne z lista po stronie klienta: stripped(subject) + (contractorId
 // LUB email partnera). Zwraca najnowsze NA GORZE — zeby od razu bylo widac
 // ostatnia odpowiedz ("odpowiedziane").
+// GET /api/emails/pauza — pauza logowania do skrzynek (services/poczta-pauza.js,
+// POST/DELETE niżej przy imap-rozmiar). PRZED router.get('/emails/:id').
+router.get('/emails/pauza', async (req, res) => {
+  const pauza = require('../services/poczta-pauza');
+  try { res.json({ ok: true, ...pauza.podglad(await pauza.stan(require('../db')), getAccounts()) }); }
+  catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
 // GET /api/emails/recipient-suggest — wszystkie adresy email kontrahentow
 // (PL Contractor + ContractorContact + ES EsContractor) do autouzupelniania
 // pola "Do" w kompozytorze. Zwraca distinct {email, name, source}. MUSI byc
@@ -1844,6 +1852,36 @@ router.post('/emails/imap-rozmiar', async (req, res) => {
     catch (e) { skrzynki.push({ skrzynka: account.inbox, blad: e.message }); }
   }
   res.json({ ok: true, skrzynki });
+});
+
+/* PAUZA LOGOWANIA DO SKRZYNEK (1.12.2026, services/poczta-pauza.js): poller
+ * i kanarki nie łączą się ze wstrzymanymi skrzynkami (np. stare hasło po
+ * blokadzie serwera — złe logowania co 5 min blokują adres CRM). Wysyłka na
+ * żądanie działa jak dotąd. Bez odcisków haseł w odpowiedzi.
+ * GET  /emails/pauza (zdefiniowane wyżej, przed /emails/:id)
+ * POST /emails/pauza {skrzynki?: ["info"], hosty?: ["h22.seohost.pl"], do: ISO (≤ 7 dni),
+ *                     az_do_zmiany_hasla?: true, powod?}
+ * DELETE /emails/pauza[?id=] — jeden wpis albo wszystkie. */
+router.post('/emails/pauza', async (req, res) => {
+  const pauza = require('../services/poczta-pauza');
+  const kto = String(req.headers['x-crm-user'] || req.headers['x-agent'] || '').trim().slice(0, 60) || null;
+  try {
+    const wynik = await pauza.dodaj(require('../db'), getAccounts(), { ...(req.body || {}), kto });
+    console.log(`[poczta-pauza] wstrzymane: ${wynik.wstrzymane_teraz.join(', ') || '-'} (${kto || 'api'})`);
+    res.json({ ok: true, ...wynik });
+  } catch (e) {
+    res.status(e.status || 500).json({ ok: false, error: e.message });
+  }
+});
+router.delete('/emails/pauza', async (req, res) => {
+  const pauza = require('../services/poczta-pauza');
+  try {
+    const wynik = await pauza.zdejmij(require('../db'), getAccounts(), req.query.id ? String(req.query.id) : null);
+    console.log(`[poczta-pauza] zdjęta ${req.query.id ? 'pauza ' + req.query.id : 'cała pauza'}; wstrzymane: ${wynik.wstrzymane_teraz.join(', ') || '-'}`);
+    res.json({ ok: true, ...wynik });
+  } catch (e) {
+    res.status(e.status || 500).json({ ok: false, error: e.message });
+  }
 });
 
 /* SPRZĄTANIE KANARKÓW (3.11.2026): testowe maile CRM ([CRM-KANAREK] w temacie)

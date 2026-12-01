@@ -15,6 +15,7 @@ const { fetchWithTimeout } = require('./http');
 const { verifyVat } = require('./vies');
 const { findBestContractors, sameContractorName } = require('./services/contractor-match');
 const alarmyPoczty = require('./services/alarmy-poczty');
+const pocztaPauza = require('./services/poczta-pauza');
 const { awariaSerwera } = alarmyPoczty;
 
 // ============ CONFIG ============
@@ -2238,6 +2239,7 @@ function stanPollera() {
     etap: etapCyklu,
     trwaS: pollStartedAt ? Math.round((Date.now() - pollStartedAt) / 1000) : null,
     kanarkiWToku,
+    pauza: ostatniaPauza,
     bledySkrzynek,
     alarmy: alarmyPoczty.podglad(), // otwarte incydenty (serwery / pojedyncze skrzynki)
   };
@@ -2358,6 +2360,7 @@ async function czuwajNadCisza(accounts) {
  */
 const MARKER_KANARKA = '[CRM-KANAREK]';
 const KANAREK_CO_N_CYKLI = 72;                 // 72 × 5 min = 6 h
+let ostatniaPauza = [];                          // skrzynki wstrzymane w ostatnim cyklu (services/poczta-pauza.js)
 let kanarkiWToku = false;                       // wysyłka kanarków biegnie obok cyklu — jedna naraz
 const KANAREK_LIMIT_MS = 30 * 60 * 1000;       // po tylu minutach uznajemy, że nie doleciał
 
@@ -2532,11 +2535,17 @@ async function pollAll() {
   pollInFlight = true;
   pollStartedAt = Date.now();
   try {
-  const accounts = getAccounts();
-  if (accounts.length === 0) {
+  const wszystkieKonta = getAccounts();
+  if (wszystkieKonta.length === 0) {
     console.log('[inbox-poller] No IMAP_ACCOUNTS configured, skipping');
     return;
   }
+  // Pauza (services/poczta-pauza.js): wstrzymane skrzynki bez logowania —
+  // ani odczytu, ani Wysłanych, ani rescanu, ani kanarków.
+  const wstrzymane = await pocztaPauza.wstrzymane(prisma, wszystkieKonta);
+  ostatniaPauza = [...wstrzymane];
+  if (wstrzymane.size) console.log(`[inbox-poller] pauza: bez logowania do ${ostatniaPauza.join(', ')}`);
+  const accounts = wstrzymane.size ? wszystkieKonta.filter(a => !wstrzymane.has(a.inbox)) : wszystkieKonta;
   pollCycleCount++;
   rozgrzewanie.zacznijCykl(pollCycleCount);
   const shouldRescan = pollCycleCount % RESCAN_EVERY_N_CYCLES === 0;
