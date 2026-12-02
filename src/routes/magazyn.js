@@ -1391,7 +1391,7 @@ router.delete('/kartony/:id', asyncHandler(async (req, res) => {
  * Właściciel: „Wpisz w system wymiary kartoników, żeby dało się oszacować, ile
  * pudełek gotowych w ekspozytorach wejdzie w dany karton”. Wymiary przy boxach
  * w katalogu (Product.extras.ekspozytorCm); liczy services/ekspozytory.js —
- * ekspozytor stoi (obrót tylko wokół pionu), karton może leżeć na dowolnym boku. */
+ * ekspozytory obracane dowolnie (to zamknięte pudełka). */
 router.get('/ekspozytory', asyncHandler(async (req, res) => {
   const prisma = req.app.locals.prisma;
   const boxy = await prisma.product.findMany({ where: { category: 'template' }, orderBy: { ean: 'asc' } });
@@ -1440,7 +1440,9 @@ router.post('/ekspozytory/pojemnosc', asyncHandler(async (req, res) => {
     const r = { nazwa: k.nazwa, wymiaryCm: [k.dlugoscCm, k.szerokoscCm, k.wysokoscCm], ile: Object.fromEntries(znane.map(ean => [ean, ekspozytory.ileWejdzie(k, kontekst.ekspozytory[ean])])) };
     if (lista && lista.length) {
       r.wszystkoWJednym = ekspozytory.upakuj(k, lista).niezmiescilo.length === 0;
-      r.kartonow = ekspozytory.ileKartonow(k, lista).kartonow;
+      const ik = ekspozytory.ileKartonow(k, lista);
+      r.kartonow = ik.kartonow;
+      if (ik.rozklad) r.rozklad = ik.rozklad; // co do którego kartonu: [{ean: sztuk}, …]
     }
     return r;
   });
@@ -1451,7 +1453,7 @@ router.post('/ekspozytory/pojemnosc', asyncHandler(async (req, res) => {
     const najm = lista.length ? ekspozytory.najmniejszyKarton(kartony, lista) : null;
     odp.najmniejszyKarton = najm ? { nazwa: najm.nazwa, wymiaryCm: [najm.dlugoscCm, najm.szerokoscCm, najm.wysokoscCm] } : null;
   }
-  odp.uwaga = 'Szacunek: ekspozytor stoi (obrót tylko wokół pionu), karton może leżeć na dowolnym boku. Magazyn czasem upchnie więcej.';
+  odp.uwaga = 'Szacunek: ekspozytory obracane dowolnie, bez sprawdzania podparcia. Magazyn czasem upchnie więcej.';
   res.json(odp);
 }));
 

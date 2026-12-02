@@ -52,12 +52,22 @@ test('najmniejszy karton i liczba kartonów', () => {
   assert.equal(E.najmniejszyKarton(KARTONY, sztuki([{ ean: 'BOX-STICK-30', qty: 2 }])).nazwa, '205', '2 sticki leżą jeden na drugim — 12 cm');
   assert.equal(E.najmniejszyKarton(KARTONY, sztuki([{ ean: 'BOX-STICK-30', qty: 1 }])).nazwa, 'pud/164');
   assert.equal(E.najmniejszyKarton(KARTONY, sztuki([{ ean: 'BOX-COLLECTION-30', qty: 9 }])), null, 'do żadnego jednego');
-  assert.deepEqual(E.ileKartonow(karton('pud/pom'), sztuki([{ ean: 'BOX-COLLECTION-30', qty: 9 }])), { kartonow: 3 });
-  assert.deepEqual(E.ileKartonow(karton('205'), sztuki([{ ean: 'BOX-COLLECTION-30', qty: 3 }])), { kartonow: 3 });
+  assert.equal(E.ileKartonow(karton('pud/pom'), sztuki([{ ean: 'BOX-COLLECTION-30', qty: 9 }])).kartonow, 3);
+  assert.deepEqual(E.ileKartonow(karton('205'), sztuki([{ ean: 'BOX-COLLECTION-30', qty: 3 }])).rozklad, [{ 'BOX-COLLECTION-30': 1 }, { 'BOX-COLLECTION-30': 1 }, { 'BOX-COLLECTION-30': 1 }]);
   const nieWchodzi = E.ileKartonow(karton('sklepowy'), sztuki([{ ean: 'BOX-COLLECTION-30', qty: 1 }]));
   assert.equal(nieWchodzi.kartonow, null);
   assert.equal(nieWchodzi.nieWchodzi.ean, 'BOX-COLLECTION-30');
   assert.deepEqual(E.rozwin([{ ean: 'BOX-NOWY-30', qty: 2 }], WYMIARY), { lista: [], brak: ['BOX-NOWY-30'] }, 'bez wymiarów — zgłoszony');
+});
+
+test('zamówienie 2.12.2026: 5 Collection + 5 Stick + 1 Mascara (dowolny obrót) → 2 największe kartony, rozkład sumuje się do zamówienia', () => {
+  const zam = sztuki([{ ean: 'BOX-COLLECTION-30', qty: 5 }, { ean: 'BOX-STICK-30', qty: 5 }, { ean: 'BOX-MASCARA-30', qty: 1 }]);
+  assert.ok(E.upakuj(karton('pud/pom'), zam).niezmiescilo.length > 0, 'do jednego nie wejdzie (objętość 1,14 kartonu)');
+  const r = E.ileKartonow(karton('pud/pom'), zam);
+  assert.equal(r.kartonow, 2);
+  const suma = {};
+  for (const k of r.rozklad) for (const [ean, n] of Object.entries(k)) suma[ean] = (suma[ean] || 0) + n;
+  assert.deepEqual(suma, { 'BOX-COLLECTION-30': 5, 'BOX-STICK-30': 5, 'BOX-MASCARA-30': 1 });
 });
 
 test('wymiary z katalogu: Product.extras.ekspozytorCm', () => {

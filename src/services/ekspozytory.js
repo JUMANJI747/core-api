@@ -9,14 +9,13 @@
  * wysokosc} przy boxach BOX-*-30 (zmiana: PUT /api/magazyn/ekspozytory/:ean).
  *
  * Same obliczenia, bez bazy:
- *  - ekspozytor stoi (towar nie może się wysypać) — obracamy go tylko wokół
- *    pionu; karton może leżeć na dowolnym boku, ale pion jest wspólny dla
- *    całej zawartości;
+ *  - ekspozytor można obracać dowolnie (właściciel: „możesz dowolnie obracać
+ *    ekspozytor” — to zamknięte pudełka); podparcia nie sprawdzamy;
  *  - ileWejdzie(karton, ekspozytor) — jeden rodzaj, siatka w najlepszym ustawieniu;
- *  - upakuj(karton, lista) — mieszane ekspozytory: heurystyka gilotynowa (od
- *    największych, do najciaśniejszego wolnego miejsca, dwa warianty cięcia).
- *    To szacunek: magazyn czasem upchnie więcej, rzadko mniej;
- *  - ileKartonow(karton, lista), najmniejszyKarton(kartony, lista);
+ *  - upakuj(karton, lista) — mieszane ekspozytory: maksymalne wolne przestrzenie,
+ *    kilka kolejności i reguł układania. To szacunek: magazyn czasem upchnie
+ *    więcej, rzadko mniej;
+ *  - ileKartonow(karton, lista) (+ rozkład na kartony), najmniejszyKarton(kartony, lista);
  *  - kartonDlaEkspozytorow(items, kontekst) — karton do szacunku kuriera, gdy
  *    zamówienie to same zatowarowane ekspozytory o znanych wymiarach. */
 
@@ -38,10 +37,20 @@ function wymiaryEkspozytora(produkt) {
   return wymiary(ex.ekspozytorCm);
 }
 
-// Każda krawędź kartonu może być pionem — trzy ustawienia [poziom, poziom, pion].
+// Każda krawędź kartonu może być pionem — trzy ustawienia [poziom, poziom, pion]
+// (przy dowolnym obracaniu pudełek to tylko dodatkowe próby układania warstwami).
 const ustawieniaKartonu = ([a, b, c]) => [[a, b, c], [a, c, b], [b, c, a]];
-// Ekspozytor stoi: obrót tylko wokół pionu.
-const obroty = ([d, s, w]) => (d === s ? [[d, s, w]] : [[d, s, w], [s, d, w]]);
+// Ekspozytor można obracać dowolnie (właściciel, 2.12.2026: „możesz dowolnie obracać
+// ekspozytor” — to zamknięte pudełka) — wszystkie różne ustawienia z 6.
+function obroty([d, s, w]) {
+  const widziane = new Set();
+  return [[d, s, w], [s, d, w], [d, w, s], [w, d, s], [s, w, d], [w, s, d]].filter((o) => {
+    const k = o.join('x');
+    if (widziane.has(k)) return false;
+    widziane.add(k);
+    return true;
+  });
+}
 
 /** Ile ekspozytorów jednego rodzaju wejdzie do kartonu (siatka, najlepsze ustawienie). */
 function ileWejdzie(karton, ekspozytor) {
@@ -130,17 +139,20 @@ function upakuj(karton, lista) {
   return najlepszy;
 }
 
-/** Ile takich kartonów potrzeba na całą listę; null, gdy coś nie wchodzi nawet do pustego. */
+/** Ile takich kartonów potrzeba na całą listę (+ `rozklad`: co do którego kartonu,
+ *  {ean: sztuk}); null, gdy coś nie wchodzi nawet do pustego. */
 function ileKartonow(karton, lista) {
   let reszta = (lista || []).slice();
-  let n = 0;
+  const rozklad = [];
   while (reszta.length) {
     const r = upakuj(karton, reszta);
     if (!r.zmiescilo.length) return { kartonow: null, nieWchodzi: reszta[0] };
-    n += 1;
+    const w = {};
+    for (const p of r.zmiescilo) w[p.ean || p.nazwa || '?'] = (w[p.ean || p.nazwa || '?'] || 0) + 1;
+    rozklad.push(w);
     reszta = r.niezmiescilo;
   }
-  return { kartonow: n };
+  return { kartonow: rozklad.length, rozklad };
 }
 
 /** Najmniejszy (objętością) karton z listy, do którego wejdzie cała lista; null = żaden. */
