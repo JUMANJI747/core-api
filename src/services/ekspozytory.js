@@ -52,8 +52,8 @@ function obroty([d, s, w]) {
   });
 }
 
-/** Ile ekspozytorów jednego rodzaju wejdzie do kartonu (siatka, najlepsze ustawienie). */
-function ileWejdzie(karton, ekspozytor) {
+/** Siatka: wszystkie pudełka ustawione tak samo, najlepsze ustawienie. */
+function ileWSiatce(karton, ekspozytor) {
   const k = wymiary(karton);
   const e = wymiary(ekspozytor);
   if (!k || !e) return 0;
@@ -62,6 +62,18 @@ function ileWejdzie(karton, ekspozytor) {
     for (const [d, s, w] of obroty(e)) max = Math.max(max, Math.floor(kd / d) * Math.floor(ks / s) * Math.floor(kw / w));
   }
   return max;
+}
+
+/** Ile ekspozytorów jednego rodzaju wejdzie do kartonu: lepszy wynik z siatki i z układania
+ *  (układanie łączy ustawienia — np. 4 Collection w „2x205” na krzyż, siatka widzi 2). */
+function ileWejdzie(karton, ekspozytor) {
+  const k = wymiary(karton);
+  const e = wymiary(ekspozytor);
+  if (!k || !e) return 0;
+  const siatka = ileWSiatce(k, e);
+  const gorna = Math.floor(objetosc(k) / objetosc(e)); // więcej nie wejdzie z samej objętości
+  if (gorna <= siatka) return siatka;
+  return Math.max(siatka, upakuj(k, Array.from({ length: gorna }, () => ({ wymiary: e }))).zmiescilo.length);
 }
 
 /* Wolne miejsce to „maksymalne przestrzenie” {x,y,z,d,s,w}, które mogą na siebie
@@ -204,5 +216,5 @@ function kartonDlaEkspozytorow(items, kontekst) {
 }
 
 module.exports = {
-  wymiary, wymiaryEkspozytora, ileWejdzie, upakuj, ileKartonow, najmniejszyKarton, rozwin, kartonDlaEkspozytorow,
+  wymiary, wymiaryEkspozytora, ileWejdzie, ileWSiatce, upakuj, ileKartonow, najmniejszyKarton, rozwin, kartonDlaEkspozytorow,
 };

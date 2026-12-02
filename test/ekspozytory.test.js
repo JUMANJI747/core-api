@@ -24,10 +24,11 @@ test('ile ekspozytorów jednego rodzaju wejdzie do standardowych kartonów', () 
   assert.deepEqual(tabela, {
     '205': [1, 2, 3], // Collection, tusz, stick
     'pud/164': [0, 0, 1],
-    '2x205': [2, 4, 12],
+    '2x205': [4, 4, 12], // 4 Collection na krzyż (2 płasko + 2 na boku), siatka widzi 2
     'sklepowy': [0, 0, 0],
-    'pud/pom': [4, 8, 10],
+    'pud/pom': [4, 12, 14], // układanie z różnymi ustawieniami; siatka: 4, 8, 10
   });
+  assert.deepEqual(Object.values(WYMIARY).map(w => E.ileWSiatce(karton('pud/pom'), w)), [4, 8, 10]);
   assert.equal(E.ileWejdzie({ dlugoscCm: 0, szerokoscCm: 10, wysokoscCm: 10 }, [5, 5, 5]), 0, 'złe wymiary = 0');
 });
 
@@ -41,7 +42,7 @@ test('mieszanka: #11 (1 Collection + 2 sticki + 4 tusze) wchodzi do „pud/pom�
 test('układanie mieszanki nie daje mniej niż siatka jednego rodzaju (żaden karton, żaden ekspozytor)', () => {
   for (const k of KARTONY) {
     for (const [ean, w] of Object.entries(WYMIARY)) {
-      const siatka = E.ileWejdzie(k, w);
+      const siatka = E.ileWSiatce(k, w);
       assert.ok(E.upakuj(k, sztuki([{ ean, qty: siatka + 1 }])).zmiescilo.length >= siatka, `${k.nazwa} ${ean}`);
     }
   }
