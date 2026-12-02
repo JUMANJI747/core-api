@@ -16,6 +16,8 @@
  *  - `opisSzacunku` — jedno zdanie dla człowieka.
  * Wycenę w GK robi routes/magazyn.js (wycenKuriera). */
 
+const { kartonDlaEkspozytorow } = require('./ekspozytory');
+
 const EAN_EKSPOZYTORA = 'EKSPOZYTOR';
 
 /** Sztuki towaru (bez nagłówków boxów i pustych ekspozytorów) oraz liczba
@@ -34,11 +36,16 @@ function policz(items) {
 
 /* Kartony z praktyki magazynu: „pud/164" 29×19×10 (do 60 szt. luzem),
  * „205" 37×27×18 (do ~150 szt. albo 1 zatowarowany ekspozytor),
- * „2x205" 37×27×38 (2 ekspozytory albo do ~300 szt.). Powyżej — 40×40×40. */
-function szacujPaczke(items, wagaKg) {
+ * „2x205" 37×27×38 (2 ekspozytory albo do ~300 szt.). Powyżej — 40×40×40.
+ * 2.12.2026: zamówienie z SAMYCH ekspozytorów o znanych wymiarach dostaje
+ * najmniejszy standardowy karton, do którego wejdą (services/ekspozytory.js;
+ * `kontekst` = wymiary ekspozytorów + kartony z bazy). Bez kontekstu — jak dawniej. */
+function szacujPaczke(items, wagaKg, kontekst = null) {
   const { szt, ekspozytory } = policz(items);
+  const zWymiarow = ekspozytory > 0 ? kartonDlaEkspozytorow(items, kontekst) : null;
   let d;
-  if (ekspozytory > 0) d = { dlugoscCm: 37, szerokoscCm: 27, wysokoscCm: Math.min(19 * ekspozytory, 76) };
+  if (zWymiarow) d = zWymiarow;
+  else if (ekspozytory > 0) d = { dlugoscCm: 37, szerokoscCm: 27, wysokoscCm: Math.min(19 * ekspozytory, 76) };
   else if (szt <= 60) d = { dlugoscCm: 29, szerokoscCm: 19, wysokoscCm: 10 };
   else if (szt <= 150) d = { dlugoscCm: 37, szerokoscCm: 27, wysokoscCm: 18 };
   else if (szt <= 300) d = { dlugoscCm: 37, szerokoscCm: 27, wysokoscCm: 38 };

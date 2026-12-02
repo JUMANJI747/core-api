@@ -28,6 +28,7 @@ const { PRODUCT_WEIGHTS } = require('./glob-helpers');
 const { pdfZamowienia, trescMaila } = require('../services/magazyn-druk');
 const { sprawdzOdbiorce } = require('../services/adres-gk');
 const { szacujPaczke, limitCeny, zaDrogo, opisSzacunku, zl } = require('../services/kurier-szacunek');
+const ekspozytory = require('../services/ekspozytory');
 const { naprawKuriera, rodzajBledu, naruszeniaPoprawki } = require('../services/kurier-naprawa');
 const { kiedyPowiadomic, opisTerminu } = require('../services/godziny-magazynu');
 const { normalizujTelefon, KIERUNKOWE } = require('../services/telefon');
@@ -245,8 +246,32 @@ async function wycenKuriera(prisma, adres, paczka, extra = {}) {
    przewoźnika i liczbę ofert. Wynik trzymamy 30 min w pamięci, żeby „sprawdź
    cenę" w formularzu i samo złożenie zamówienia nie pytały GK dwa razy. */
 const _szacunki = new Map(); // klucz → { o: szacunek, t }
+
+/* WYMIARY EKSPOZYTORÓW DO SZACUNKU PACZKI (2.12.2026): wymiary boxów z katalogu
+ * (Product.extras.ekspozytorCm) i standardowe kartony (WarehouseBox), pamiętane
+ * 10 min; zmiana wymiarów albo kartonów kasuje pamięć. Błąd bazy = szacunek po
+ * staremu (kontekst null). */
+let _pakowanie = { o: 0, kontekst: null };
+async function kontekstPakowania(prisma, { swiezy = false } = {}) {
+  if (!swiezy && _pakowanie.kontekst && Date.now() - _pakowanie.o < 10 * 60 * 1000) return _pakowanie.kontekst;
+  try {
+    const [boxy, kartony] = await Promise.all([
+      prisma.product.findMany({ where: { category: 'template' } }),
+      prisma.warehouseBox.findMany({ where: { aktywny: true }, orderBy: { createdAt: 'asc' } }),
+    ]);
+    const wymiaryPoEan = {};
+    for (const p of boxy) { const w = ekspozytory.wymiaryEkspozytora(p); if (w) wymiaryPoEan[String(p.ean).toUpperCase()] = w; }
+    _pakowanie = {
+      o: Date.now(),
+      kontekst: { ekspozytory: wymiaryPoEan, nazwy: Object.fromEntries(boxy.map(p => [String(p.ean).toUpperCase(), p.name])), kartony: kartony.map(k => ({ nazwa: k.nazwa, dlugoscCm: k.dlugoscCm, szerokoscCm: k.szerokoscCm, wysokoscCm: k.wysokoscCm })) },
+    };
+  } catch (e) { console.warn('[magazyn] wymiary ekspozytorów/kartonów niedostępne:', e.message); }
+  return _pakowanie.kontekst;
+}
+const zapomnijPakowanie = () => { _pakowanie.o = 0; };
+
 async function szacunekKuriera(prisma, adres, linie) {
-  const paczka = szacujPaczke(linie, wagaZPozycji(linie, 0));
+  const paczka = szacujPaczke(linie, wagaZPozycji(linie, 0), await kontekstPakowania(prisma));
   const klucz = crypto.createHash('sha1').update(JSON.stringify([adres.street, adres.houseNumber, adres.postCode, adres.city, adres.country, paczka])).digest('hex');
   const teraz = Date.now();
   for (const [k, v] of _szacunki) if (teraz - v.t > 30 * 60 * 1000) _szacunki.delete(k);
@@ -285,6 +310,7 @@ async function zamowKuriera(o, prisma, { bezLimitu = false, productId = null } =
   // powód zamiast odrzucenia z GK, i bez zbędnego wywołania.
   const spr = sprawdzOdbiorce(o.odbiorca);
   if (spr.bledy.length) throw new Error(`adres nie przejdzie w GlobKurier: ${spr.bledy.join('; ')} — popraw odbiorcę i ponów`);
+  await kontekstPakowania(prisma);
   const { quoteId, offers } = await wycenKuriera(prisma, spr.adres, kartonZ(o), { invoiceNumber: o.invoiceNumber || undefined });
   // productId = inny przewoźnik wskazany przy naprawie (najtańszy odrzucił albo nie ma terminu).
   const oferta = productId == null ? offers[0] : offers.find(x => String(x.productId) === String(productId));
@@ -373,10 +399,11 @@ async function swiezeZlecenieGk(prisma, o, odMs, pobierz = null) {
   return null;
 }
 
-/** Karton do wyceny: wybrany przez magazyn, a zanim go wybierze — szacowany. */
+/** Karton do wyceny: wybrany przez magazyn, a zanim go wybierze — szacowany
+ *  (z wymiarami ekspozytorów, gdy kontekstPakowania był już wczytany). */
 function kartonZ(o) {
   if (o.dlugoscCm && o.szerokoscCm && o.wysokoscCm && o.wagaKg != null) return { wagaKg: o.wagaKg, dlugoscCm: o.dlugoscCm, szerokoscCm: o.szerokoscCm, wysokoscCm: o.wysokoscCm };
-  return szacujPaczke(o.items || [], wagaZPozycji(o.items || [], 0));
+  return szacujPaczke(o.items || [], wagaZPozycji(o.items || [], 0), _pakowanie.kontekst);
 }
 
 /* ---------- AUTOMATYCZNA NAPRAWA AUTO-LISTU (18.11.2026) ----------
@@ -461,6 +488,7 @@ function narzedziaNaprawy(prisma, id, { proba = null, niepewneOd = null } = {}) 
       const o = await wez();
       const spr = sprawdzOdbiorce(o.odbiorca);
       if (spr.bledy.length) return { ok: false, blad: `adres nie przejdzie w GlobKurier: ${spr.bledy.join('; ')}` };
+      await kontekstPakowania(prisma);
       const { offers } = await wycenKuriera(prisma, spr.adres, kartonZ(o));
       const szac = o.kurierSzacunek && Number(o.kurierSzacunek.cena);
       return {
@@ -1347,6 +1375,7 @@ router.post('/kartony', asyncHandler(async (req, res) => {
   if (!(d > 0 && s > 0 && h > 0)) return res.status(400).json({ ok: false, error: 'podaj wymiary (cm)' });
   const nazwa = String(b.nazwa || `${d}×${s}×${h}`).slice(0, 80);
   const k = await prisma.warehouseBox.create({ data: { nazwa, dlugoscCm: d, szerokoscCm: s, wysokoscCm: h, wagaKg: Number.isFinite(w) && w > 0 ? w : 0 } });
+  zapomnijPakowanie();
   res.json({ ok: true, karton: { id: k.id, nazwa: k.nazwa, dlugoscCm: k.dlugoscCm, szerokoscCm: k.szerokoscCm, wysokoscCm: k.wysokoscCm, wagaKg: Number(k.wagaKg) } });
 }));
 
@@ -1354,7 +1383,76 @@ router.delete('/kartony/:id', asyncHandler(async (req, res) => {
   if (!tylkoWlasciciel(req, res)) return; // magazyn może dodawać kartony, usuwać tylko my
   const prisma = req.app.locals.prisma;
   await prisma.warehouseBox.update({ where: { id: req.params.id }, data: { aktywny: false } });
+  zapomnijPakowanie();
   res.json({ ok: true });
+}));
+
+/* ---------- EKSPOZYTORY: wymiary i ile wejdzie do kartonu (2.12.2026) ----------
+ * Właściciel: „Wpisz w system wymiary kartoników, żeby dało się oszacować, ile
+ * pudełek gotowych w ekspozytorach wejdzie w dany karton”. Wymiary przy boxach
+ * w katalogu (Product.extras.ekspozytorCm); liczy services/ekspozytory.js —
+ * ekspozytor stoi (obrót tylko wokół pionu), karton może leżeć na dowolnym boku. */
+router.get('/ekspozytory', asyncHandler(async (req, res) => {
+  const prisma = req.app.locals.prisma;
+  const boxy = await prisma.product.findMany({ where: { category: 'template' }, orderBy: { ean: 'asc' } });
+  res.json({ ok: true, ekspozytory: boxy.map(p => ({ ean: p.ean, nazwa: p.name, wymiaryCm: ekspozytory.wymiaryEkspozytora(p) })) });
+}));
+
+router.put('/ekspozytory/:ean', asyncHandler(async (req, res) => {
+  if (!tylkoWlasciciel(req, res)) return;
+  const prisma = req.app.locals.prisma;
+  const ean = String(req.params.ean || '').trim().toUpperCase();
+  const b = req.body || {};
+  const w = ekspozytory.wymiary({ dlugoscCm: b.dlugoscCm, szerokoscCm: b.szerokoscCm, wysokoscCm: b.wysokoscCm });
+  if (!w || w.some(v => v > 200)) return res.status(400).json({ ok: false, error: 'podaj dlugoscCm, szerokoscCm, wysokoscCm w cm (1–200); wysokość = gdy ekspozytor stoi' });
+  const p = await prisma.product.findUnique({ where: { ean } });
+  if (!p || p.category !== 'template') return res.status(404).json({ ok: false, error: `nie ma boxa ${ean} (lista: GET /api/magazyn/ekspozytory)` });
+  const extras = (typeof p.extras === 'object' && p.extras) ? p.extras : {};
+  await prisma.product.update({ where: { ean }, data: { extras: { ...extras, ekspozytorCm: { dlugosc: w[0], szerokosc: w[1], wysokosc: w[2] } } } });
+  zapomnijPakowanie();
+  res.json({ ok: true, ean, nazwa: p.name, wymiaryCm: w });
+}));
+
+/* POST /ekspozytory/pojemnosc {karton?: {dlugoscCm, szerokoscCm, wysokoscCm}, kartonNazwa?, items?: [{ean, qty}]}
+ * Bez kartonu — wszystkie standardowe. Dla każdego: ile ekspozytorów danego rodzaju
+ * wejdzie (`ile`); z `items` (mieszanka) także, czy całość wejdzie do jednego i ile
+ * takich kartonów trzeba, oraz najmniejszy standardowy karton na całość. */
+router.post('/ekspozytory/pojemnosc', asyncHandler(async (req, res) => {
+  const prisma = req.app.locals.prisma;
+  const b = req.body || {};
+  const kontekst = await kontekstPakowania(prisma, { swiezy: true });
+  if (!kontekst) return res.status(503).json({ ok: false, error: 'nie udało się wczytać wymiarów ekspozytorów i kartonów' });
+  let kartony = kontekst.kartony;
+  if (b.karton) {
+    const w = ekspozytory.wymiary(b.karton);
+    if (!w) return res.status(400).json({ ok: false, error: 'karton: {dlugoscCm, szerokoscCm, wysokoscCm} w cm' });
+    kartony = [{ nazwa: String(b.karton.nazwa || `${w[0]}×${w[1]}×${w[2]}`), dlugoscCm: w[0], szerokoscCm: w[1], wysokoscCm: w[2] }];
+  } else if (b.kartonNazwa) {
+    kartony = kontekst.kartony.filter(k => String(k.nazwa).toLowerCase() === String(b.kartonNazwa).trim().toLowerCase());
+    if (!kartony.length) return res.status(404).json({ ok: false, error: `nie ma kartonu „${b.kartonNazwa}” (lista: GET /api/magazyn/kartony)` });
+  }
+  const znane = Object.keys(kontekst.ekspozytory).sort();
+  const nazwa = (ean) => kontekst.nazwy[ean] || ean;
+  let lista = null;
+  let brak = [];
+  if (Array.isArray(b.items)) ({ lista, brak } = ekspozytory.rozwin(b.items.map(i => ({ ...i, nazwa: nazwa(String(i.ean || '').toUpperCase()) })), kontekst.ekspozytory));
+  const wyniki = kartony.map(k => {
+    const r = { nazwa: k.nazwa, wymiaryCm: [k.dlugoscCm, k.szerokoscCm, k.wysokoscCm], ile: Object.fromEntries(znane.map(ean => [ean, ekspozytory.ileWejdzie(k, kontekst.ekspozytory[ean])])) };
+    if (lista && lista.length) {
+      r.wszystkoWJednym = ekspozytory.upakuj(k, lista).niezmiescilo.length === 0;
+      r.kartonow = ekspozytory.ileKartonow(k, lista).kartonow;
+    }
+    return r;
+  });
+  const odp = { ok: true, ekspozytory: znane.map(ean => ({ ean, nazwa: nazwa(ean), wymiaryCm: kontekst.ekspozytory[ean] })), kartony: wyniki };
+  if (lista) {
+    odp.sztuk = lista.length;
+    if (brak.length) odp.brakWymiarow = brak;
+    const najm = lista.length ? ekspozytory.najmniejszyKarton(kartony, lista) : null;
+    odp.najmniejszyKarton = najm ? { nazwa: najm.nazwa, wymiaryCm: [najm.dlugoscCm, najm.szerokoscCm, najm.wysokoscCm] } : null;
+  }
+  odp.uwaga = 'Szacunek: ekspozytor stoi (obrót tylko wokół pionu), karton może leżeć na dowolnym boku. Magazyn czasem upchnie więcej.';
+  res.json(odp);
 }));
 
 // Katalog dla formularza właściciela (bez cen — ten sam obiekt trafia do widoku).
