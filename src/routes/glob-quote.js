@@ -5,6 +5,7 @@ const https = require('https');
 const { getReceivers, getQuote, getPickupTimes, findNearestPickupDate, extractPickupSlots, getAddons, getOrderLabels, createOrder, getOrders, getCountries } = require('../glob-client');
 const { PACKAGE_PRESETS, calculatePackageFromItems, PACZKOMAT_SIZES, COUNTRY_IDS, normalizeCountry } = require('./glob-helpers');
 const { wymogDeklaracji } = require('../services/kraje-ue');
+const { kurierPrzywoziEtykiete, dodatekPodjazdu, wybierzZGrupy } = require('../services/etykieta-gk');
 const { findBestContractors } = require('../services/contractor-match');
 const { KIERUNKOWE, normalizujTelefon, telefonZTekstu } = require('../services/telefon');
 const { gkName, gkStreet, gkCity, rozbijNumerDomu, numerGk } = require('../services/adres-gk');
@@ -808,6 +809,9 @@ router.post('/glob/quote', async (req, res) => {
       currency: p.currency || 'PLN',
       deliveryTime: p.deliveryTime || p.transitTime,
       maxWeight: p.maxWeight,
+      // GLS „kurier z etykietą”: listu nie da się pobrać (services/etykieta-gk.js) —
+      // auto-list magazynu bierze takie oferty tylko, gdy innych nie ma.
+      ...(kurierPrzywoziEtykiete(p) ? { kurierPrzywoziEtykiete: true } : {}),
     }));
 
     // Resolve realistic pickup date per top-5 offer (parallel). GlobKurier
@@ -1187,13 +1191,21 @@ router.post('/glob/order', async (req, res) => {
     }
 
     let requiredAddons = [];
+    // id dodatku → kategoria (PAID_PICKUP, COURIER_WITH_LABEL…) — do wyboru z grup w odmowie GK.
+    const kategorieDodatkow = new Map();
     try {
       const addonsData = await getAddons(selectedOffer.productId, quote.quoteParams);
       const addonsList = (addonsData && (addonsData.addons || addonsData.results || addonsData.items)) || (Array.isArray(addonsData) ? addonsData : []);
       if (Array.isArray(addonsList)) {
+        for (const a of addonsList) if (a && a.id != null) kategorieDodatkow.set(parseInt(a.id), a.category);
         requiredAddons = addonsList
           .filter(a => a.isRequired || a.required)
           .map(a => ({ id: parseInt(a.id) }));
+        // LIST OD RAZU DO POBRANIA (3.12.2026, services/etykieta-gk.js): przy wyborze
+        // sposobu podjazdu (DPD, InPost) wprost „Zamawiam podjazd kuriera” — inaczej
+        // GK brał „Kurier przywiezie etykietę” i listu nie dało się pobrać.
+        const podjazd = dodatekPodjazdu(addonsList, requiredAddons, collectionType);
+        if (podjazd) requiredAddons.push({ id: podjazd });
         console.log('[glob/order] Required addons from API:', JSON.stringify(requiredAddons));
       }
     } catch (err) {
@@ -1277,11 +1289,12 @@ router.post('/glob/order', async (req, res) => {
         for (const id of req.single) {
           if (!existing.has(id)) { payload.addons.push({ id }); existing.add(id); changed = true; }
         }
-        // Grupy „dokładnie jeden": wybierz opcję po etykiecie (firma/prywatna),
-        // usuń z payloadu pozostałe opcje tej grupy.
+        // Grupy „dokładnie jeden": podjazd kuriera (list do pobrania), potem
+        // firma/prywatna po nazwie odbiorcy; nigdy „kurier przywiezie etykietę”
+        // ani „mam już kuriera”, gdy jest inna opcja. Pozostałe opcje grupy
+        // usuwamy z payloadu.
         for (const g of req.groups) {
-          const pick = g.options.find(o => (isCompany ? /firm/i.test(o.label) : /(prywat|osob)/i.test(o.label)))
-            || g.options[0];
+          const pick = wybierzZGrupy(g.options, { firma: isCompany, kategorie: kategorieDodatkow });
           const before = payload.addons.length;
           payload.addons = payload.addons.filter(a => {
             const idn = parseInt(a.id);

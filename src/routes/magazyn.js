@@ -29,6 +29,7 @@ const { pdfZamowienia, trescMaila } = require('../services/magazyn-druk');
 const { sprawdzOdbiorce } = require('../services/adres-gk');
 const { szacujPaczke, limitCeny, zaDrogo, opisSzacunku, zl } = require('../services/kurier-szacunek');
 const ekspozytory = require('../services/ekspozytory');
+const { najpierwZListem } = require('../services/etykieta-gk');
 const { naprawKuriera, rodzajBledu, naruszeniaPoprawki } = require('../services/kurier-naprawa');
 const { kiedyPowiadomic, opisTerminu } = require('../services/godziny-magazynu');
 const { normalizujTelefon, KIERUNKOWE } = require('../services/telefon');
@@ -234,7 +235,9 @@ async function wycenKuriera(prisma, adres, paczka, extra = {}) {
     ...extra,
   });
   if (!q.body || !q.body.ok) throw new Error(`wycena: ${(q.body && (q.body.error || q.body.message)) || `HTTP ${q.status}`}`);
-  const offers = q.body.offers || [];
+  // Magazyn drukuje list przy paczce: oferty z listem do pobrania najpierw, GLS
+  // „kurier z etykietą” tylko, gdy innych nie ma (services/etykieta-gk.js, 3.12.2026).
+  const offers = najpierwZListem(q.body.offers || []);
   if (!offers.length) throw new Error('wycena bez ofert');
   return { quoteId: String(q.body.quoteId), offers };
 }
