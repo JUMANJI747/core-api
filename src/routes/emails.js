@@ -6,7 +6,7 @@ const router = require('express').Router();
 const { sendMail, findAccount, extractInbox, getAccounts } = require('../mail-sender');
 const { appendToSent } = require('../imap-sent');
 const nodemailer = require('nodemailer');
-const { buildTrackingUrl } = require('../services/tracking-urls');
+const { buildTrackingUrl, przewoznikPaczki } = require('../services/tracking-urls');
 const { sendTrackingNotification, validateShipmentReady, pickLang: pickTrackingLang } = require('../services/tracking-notify');
 const { getOrders } = require('../glob-client');
 const { sendTelegram } = require('../telegram-utils');
@@ -2220,9 +2220,8 @@ async function processTrackingSearch(prisma, { search, contractorEmail, from: fr
 
     const recv = shipment.receiverAddress || shipment.receiver || shipment.recipient || {};
     const send = shipment.senderAddress || shipment.sender || {};
-    // Kurier z GK bywa OBIEKTEM {name:...} — rozpakuj, inaczej "[object Object]".
-    const rawCarrierName = shipment.productName || shipment.carrier || (shipment.product && shipment.product.name) || '';
-    const carrierName = (rawCarrierName && typeof rawCarrierName === 'object') ? (rawCarrierName.name || '') : rawCarrierName;
+    // Przewoźnik (FedEX, DPD…), nie nazwa usługi — jak w podglądzie (services/tracking-urls.js).
+    const carrierName = przewoznikPaczki(shipment);
 
     // GK /v1/orders sometimes returns shipments without trackingNumber populated
     // (the carrier number lives on a separate /v1/order/tracking?orderNumber=...
@@ -2382,7 +2381,6 @@ async function processTrackingSearch(prisma, { search, contractorEmail, from: fr
 router.post('/send-tracking-email/preview', async (req, res) => {
   const prisma = req.app.locals.prisma;
   const { compose, pickLang, validateShipmentReady } = require('../services/tracking-notify');
-  const { buildTrackingUrl } = require('../services/tracking-urls');
   const { getOrders } = require('../glob-client');
   const { scoreContractor } = require('../services/contractor-match');
 
@@ -2435,10 +2433,8 @@ router.post('/send-tracking-email/preview', async (req, res) => {
         } catch (e) { console.warn('[send-tracking-email/preview] label tracking failed:', e.message); }
       }
     }
-    // Kurier z GK bywa OBIEKTEM {name:...} — bez rozpakowania w mailu lądował
-    // "[object Object]".
-    const rawCarrier = shipment.courierName || shipment.carrier || shipment.productName || '';
-    const carrierName = (rawCarrier && typeof rawCarrier === 'object') ? (rawCarrier.name || '') : rawCarrier;
+    // Przewoźnik — ta sama funkcja co przy wysyłce, więc podgląd = wysłany mail.
+    const carrierName = przewoznikPaczki(shipment);
     const trackingUrl = buildTrackingUrl(carrierName, trackingNumber);
 
     // NASZ własny adres (delivery@... zapisany w GK jako mail odbiorcy, gdy

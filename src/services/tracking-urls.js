@@ -55,4 +55,15 @@ function buildTrackingUrl(carrierName, trackingNumber, country) {
   return `https://parcelsapp.com/en/tracking/${encodeURIComponent(tn)}`;
 }
 
-module.exports = { buildTrackingUrl };
+// PRZEWOŹNIK PACZKI Z LISTY ZLECEŃ GK (3.12.2026) — wspólne dla podglądu i wysyłki
+// maila z trackingiem. Wysyłka brała najpierw productName (nazwę USŁUGI): klient
+// dostawał „Kurier: Paczka do 5kg Regional Economy”, a link szedł na parcelsapp.com
+// zamiast fedex.com, choć podgląd pokazywał „FedEX” i link FedEx. Najpierw kurier,
+// nazwa usługi tylko, gdy kuriera brak. Kurier z GK bywa obiektem {name}.
+function przewoznikPaczki(shipment) {
+  if (!shipment) return '';
+  const nazwa = (v) => ((v && typeof v === 'object') ? (v.name || v.brandName || '') : (v || ''));
+  return String(nazwa(shipment.courierName) || nazwa(shipment.carrier) || nazwa(shipment.productName) || nazwa(shipment.product) || '').trim();
+}
+
+module.exports = { buildTrackingUrl, przewoznikPaczki };

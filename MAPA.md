@@ -155,7 +155,7 @@ przy starcie — `services/bin-check.js`.
 - `geocode.js`, `llm-geocode.js` — geokodowanie adresów.
 
 ### Logistyka / wysyłki
-- `tracking-notify.js`, `tracking-urls.js` — powiadomienia trackingu do klienta.
+- `tracking-notify.js`, `tracking-urls.js` — powiadomienia trackingu do klienta. `tracking-urls.js`: `buildTrackingUrl(przewoźnik, numer)` (link u przewoźnika; nieznany → parcelsapp) i **`przewoznikPaczki(zlecenieGk)`** (3.12.2026) — przewoźnik z pozycji listy GK (`courierName` → `carrier` {name} → dopiero `productName`), wspólny dla `POST /send-tracking-email` i `/send-tracking-email/preview` w `emails.js` (wysyłka brała nazwę usługi: „Kurier: Paczka do 5kg Regional Economy” + link parcelsapp zamiast fedex.com). Test: `test/tracking-przewoznik.test.js`.
 - `label-tracking.js` — **`extractTrackingFromLabel(hash)`**: numer kuriera z PDF etykiety GK (gdy API GK jeszcze go nie zwraca, a list już jest). Używane w `glob-quote` (post-order draft) i `emails.js send-tracking-email` (fallback przed „no carrier tracking number").
 - `auto-pair-shipments.js` — **auto-parowanie FV↔wysyłka po TOŻSAMOŚCI kontrahenta** (dokładna nazwa / zapisany adres kod+miasto) + data ±7 dni; zapisuje jawny link (fire-and-forget z GET /invoices i /glob/orders).
 - `tracking-status.js` — **`latestTrackingEvents`**: ostatnie zdarzenie trackingu GK (`latestStatus`: „W trakcie dostarczania", „Gotowa do odbioru w punkcie" + data/lokalizacja) dla paczek w drodze; cache w pamięci TTL 20 min, kilka inline + reszta w tle. Używane w `/glob/orders` → pole `lastEvent`.
