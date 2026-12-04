@@ -16,6 +16,8 @@ const { verifyVat } = require('./vies');
 const { findBestContractors, sameContractorName } = require('./services/contractor-match');
 const alarmyPoczty = require('./services/alarmy-poczty');
 const pocztaPauza = require('./services/poczta-pauza');
+// Stałe sesje IMAP (4.12.2026): jedno połączenie na skrzynkę zamiast logowania co cykl.
+const sesje = require('./services/imap-sesje');
 const { awariaSerwera } = alarmyPoczty;
 
 // ============ CONFIG ============
@@ -400,22 +402,14 @@ function zTimeoutem(promise, ms, opis) {
 }
 
 const IMAP_LIMIT_CYKLU_MS = 4 * 60 * 1000;   // krocej niz interwal pollera (5 min)
+// Limit całej pracy na sesji: limit pobierania + zapas na sprawdzenie sesji.
+const IMAP_LIMIT_PRACY_MS = IMAP_LIMIT_CYKLU_MS + 30 * 1000;
 
-/* Połączenie z limitem czasu, które SPRZĄTA po sobie (22.10.2026). Gdy limit
- * minie, a serwer połączy się później, sesja zostawała otwarta NA ZAWSZE:
- * node-imap domyślnie podtrzymuje ją (NOOP/IDLE), więc nawet socketTimeout jej
- * nie zamyka. Przy wolnym serwerze takie sieroty mnożyły połączenia i
- * dociążały go jeszcze bardziej. Spóźnione połączenie zamykamy od razu. */
-async function polaczZLimitem(account, ms, opis) {
-  const proba = connectImap(account);
-  try {
-    return await zTimeoutem(proba, ms, opis);
-  } catch (e) {
-    proba.then(spoznione => { try { spoznione.destroy(); } catch (_) {} }).catch(() => {});
-    throw e;
-  }
-}
-
+/* Połączenia pollera (INBOX, Wysłane, rescan, kanarek) idą przez stałe sesje
+ * skrzynek — services/imap-sesje.js (4.12.2026): limit czasu połączenia,
+ * zamknięcie spóźnionego połączenia (dawne polaczZLimitem, 22.10.2026)
+ * i jedna praca naraz na skrzynkę. connectImap zostaje dla narzędzi na
+ * żądanie (rescanSentSince, getCoverageStats), które łączą się osobno. */
 function connectImap(account) {
   return new Promise((resolve, reject) => {
     const imap = new Imap({
@@ -1282,22 +1276,23 @@ async function processAccount(account) {
   const { inbox, user } = account;
   console.log(`[inbox-poller] Checking ${inbox} (${user})`);
 
-  let imap;
   try {
     // Get last UID
     const state = await prisma.imapState.findUnique({ where: { inbox } });
     const lastUid = state ? state.lastUid : 0;
     console.log(`[inbox-poller] ${inbox}: lastUid=${lastUid}`);
 
-    // Connect and fetch — POD LIMITEM CZASU. Zawieszony serwer nie moze
-    // zatrzymac calego pollingu (patrz komentarz przy zTimeoutem).
-    imap = await polaczZLimitem(account, 60000, `${inbox}: polaczenie IMAP`);
+    // Pobranie przez stałą sesję skrzynki — POD LIMITEM CZASU. Zawieszony
+    // serwer nie moze zatrzymac calego pollingu (patrz komentarz przy
+    // zTimeoutem). Sesja zostaje otwarta (services/imap-sesje.js).
     const boxMeta = {};
-    const mails = await zTimeoutem(
+    const mails = await sesje.uzyj(account, {
+      opisPolaczenia: `${inbox}: polaczenie IMAP`,
+      opisPracy: `${inbox}: INBOX`,
+      limitPracyMs: IMAP_LIMIT_PRACY_MS,
+    }, imap => zTimeoutem(
       fetchMailsFromUid(imap, lastUid, 'INBOX', boxMeta),
-      IMAP_LIMIT_CYKLU_MS, `${inbox}: pobieranie z INBOX`);
-    imap.end();
-    imap = null;
+      IMAP_LIMIT_CYKLU_MS, `${inbox}: pobieranie z INBOX`));
 
     // UIDVALIDITY reset — lastUid odnosi się do STAREJ numeracji, więc fetch
     // wyżej mógł zwrócić śmieci albo nic. Odrzucamy wynik, ustawiamy lastUid
@@ -1970,8 +1965,7 @@ async function processAccount(account) {
   } catch (err) {
     console.error(`[inbox-poller] Error for ${inbox}:`, err.message);
     await markInboxFail(inbox, err.message);
-    // Po przekroczonym czasie sesja wisi — niszczymy gniazdo, nie czekamy na LOGOUT.
-    zamknijImap(imap, /przekroczono/.test(err.message));
+    // Sesję po przekroczonym czasie albo zerwaniu niszczy services/imap-sesje.js.
     return { ok: false, blad: err.message };
   }
 }
@@ -2187,41 +2181,46 @@ async function processSentFolderOnce(imap, inbox, folderName, sentKey) {
   }
 }
 
+// Siatka bezpieczeństwa całej pracy na Wysłanych; kroki mają własne limity
+// (lista folderów 60 s, każdy folder IMAP_LIMIT_CYKLU_MS).
+const LIMIT_WYSLANYCH_MS = 14 * 60 * 1000;
+
 async function processSentItems(account) {
   const { inbox, user } = account;
   console.log(`[inbox-poller] Checking SENT for ${inbox} (${user})`);
 
-  let imap;
-  let zawieszone = false;
   try {
     // Limity czasu jak w processAccount: wolny serwer poczty nie może trzymać
-    // całego cyklu (22.10.2026 cykl utknął > 15 min).
-    imap = await polaczZLimitem(account, 60000, `${inbox}: połączenie IMAP (Wysłane)`);
-
-    const folders = await zTimeoutem(findSentFolders(imap), 60000, `${inbox}: lista folderów`);
-    if (!folders.length) {
-      console.log(`[inbox-poller] ${inbox}: no SENT folder found`);
-      try { imap.end(); } catch (_) {}
-      return;
-    }
-    console.log(`[inbox-poller] ${inbox}: SENT folders = ${folders.map(f => `"${f}"`).join(', ')}`);
-    for (const folderName of folders) {
-      // Pierwszy folder (flagowany \Sent) trzyma historyczny klucz
-      // `<inbox>:sent` — ciągłość lastUid sprzed zmiany; kolejne foldery
-      // dostają klucz per-folder.
-      const sentKey = folderName === folders[0] ? `${inbox}:sent` : `${inbox}:sent:${folderName}`;
-      try {
-        await zTimeoutem(processSentFolderOnce(imap, inbox, folderName, sentKey), IMAP_LIMIT_CYKLU_MS, `${inbox}: Wysłane „${folderName}"`);
-      } catch (e) {
-        console.error(`[inbox-poller] SENT folder "${folderName}" error for ${inbox}:`, e.message);
-        // Po przekroczonym czasie to połączenie nie nadaje się do dalszej pracy.
-        if (/przekroczono/.test(e.message)) { zawieszone = true; break; }
+    // całego cyklu (22.10.2026 cykl utknął > 15 min). Ta sama stała sesja co
+    // INBOX — bez drugiego logowania (services/imap-sesje.js).
+    await sesje.uzyj(account, {
+      opisPolaczenia: `${inbox}: połączenie IMAP (Wysłane)`,
+      opisPracy: `${inbox}: Wysłane`,
+      limitPracyMs: LIMIT_WYSLANYCH_MS,
+    }, async (imap) => {
+      const folders = await zTimeoutem(findSentFolders(imap), 60000, `${inbox}: lista folderów`);
+      if (!folders.length) {
+        console.log(`[inbox-poller] ${inbox}: no SENT folder found`);
+        return;
       }
-    }
-    zamknijImap(imap, zawieszone);
+      console.log(`[inbox-poller] ${inbox}: SENT folders = ${folders.map(f => `"${f}"`).join(', ')}`);
+      for (const folderName of folders) {
+        // Pierwszy folder (flagowany \Sent) trzyma historyczny klucz
+        // `<inbox>:sent` — ciągłość lastUid sprzed zmiany; kolejne foldery
+        // dostają klucz per-folder.
+        const sentKey = folderName === folders[0] ? `${inbox}:sent` : `${inbox}:sent:${folderName}`;
+        try {
+          await zTimeoutem(processSentFolderOnce(imap, inbox, folderName, sentKey), IMAP_LIMIT_CYKLU_MS, `${inbox}: Wysłane „${folderName}"`);
+        } catch (e) {
+          // Po przekroczonym czasie to połączenie nie nadaje się do dalszej
+          // pracy: błąd kończy pracę, a sesja idzie do wymiany.
+          if (/przekroczono/.test(e.message)) throw e;
+          console.error(`[inbox-poller] SENT folder "${folderName}" error for ${inbox}:`, e.message);
+        }
+      }
+    });
   } catch (err) {
     console.error(`[inbox-poller] SENT error for ${inbox}:`, err.message);
-    zamknijImap(imap, /przekroczono/.test(err.message));
   }
 }
 
@@ -2242,17 +2241,18 @@ function stanPollera() {
     pauza: ostatniaPauza,
     bledySkrzynek,
     alarmy: alarmyPoczty.podglad(), // otwarte incydenty (serwery / pojedyncze skrzynki)
+    // Stałe sesje IMAP (4.12.2026): połączenie, logowania od startu, IDLE — bez haseł.
+    sesje: sesje.stan(),
+    // Odczyty po zgłoszeniu nowej poczty (IDLE): liczniki od startu procesu.
+    nowaPoczta: {
+      zgloszen: odczytyPoPoczcie.zgloszen,
+      odczytow: odczytyPoPoczcie.odczytow,
+      odlozonych: odczytyPoPoczcie.odlozonych,
+      ostatni: odczytyPoPoczcie.ostatni,
+      zaplanowane: [...budzikiPoczty.keys()],
+      czekaja: [...czekajaNaOdczyt],
+    },
   };
-}
-
-/* Zamknięcie połączenia IMAP. Po przekroczonym czasie end() (LOGOUT) potrafi
- * czekać na serwer, który nie odpowiada — wtedy niszczymy gniazdo od razu. */
-function zamknijImap(imap, twardo = false) {
-  if (!imap) return;
-  try {
-    if (twardo && typeof imap.destroy === 'function') imap.destroy();
-    else imap.end();
-  } catch (_) {}
 }
 
 // ============ MAIN LOOP ============
@@ -2465,38 +2465,43 @@ async function sprawdzKanarki() {
  *  usunięciem czytamy temat z serwera i porównujemy. Nigdy nie kasujemy
  *  „po UID", bo UID mógł się w międzyczasie odnosić do czegoś innego. */
 async function usunKanarkaZSerwera(account, uid, token) {
-  let imap;
   try {
-    imap = await zTimeoutem(connectImap(account), 30000, `${account.inbox}: kasowanie kanarka`);
-    await new Promise((resolve, reject) => {
-      imap.openBox('INBOX', false, (err) => err ? reject(err) : resolve());
+    // Ta sama stała sesja co odczyt (services/imap-sesje.js) — kanarek nie
+    // loguje się osobno. Po pracy sesja sama wraca do INBOX tylko do odczytu.
+    return await sesje.uzyj(account, {
+      opisPolaczenia: `${account.inbox}: kasowanie kanarka`,
+      limitPolaczeniaMs: 30000,
+      opisPracy: `${account.inbox}: kasowanie kanarka`,
+      limitPracyMs: 60000,
+    }, async (imap) => {
+      await new Promise((resolve, reject) => {
+        imap.openBox('INBOX', false, (err) => err ? reject(err) : resolve());
+      });
+      const temat = await new Promise((resolve) => {
+        let t = '';
+        const f = imap.fetch(uid, { bodies: 'HEADER.FIELDS (SUBJECT)' });
+        f.on('message', m => m.on('body', st => {
+          let buf = '';
+          st.on('data', d => { buf += d.toString('utf8'); });
+          st.once('end', () => { t = buf; });
+        }));
+        f.once('error', () => resolve(''));
+        f.once('end', () => resolve(t));
+      });
+      if (!temat.includes(token)) {
+        console.warn(`[kanarek] ${account.inbox}: uid=${uid} nie zawiera tokenu — NIE kasuję`);
+        return false;
+      }
+      await new Promise((resolve, reject) => {
+        imap.addFlags(uid, '\\Deleted', e => e ? reject(e) : resolve());
+      });
+      await new Promise((resolve) => { try { imap.expunge(() => resolve()); } catch (_) { resolve(); } });
+      console.log(`[kanarek] ${account.inbox}: skasowany z serwera (uid=${uid})`);
+      return true;
     });
-    const temat = await new Promise((resolve) => {
-      let t = '';
-      const f = imap.fetch(uid, { bodies: 'HEADER.FIELDS (SUBJECT)' });
-      f.on('message', m => m.on('body', st => {
-        let buf = '';
-        st.on('data', d => { buf += d.toString('utf8'); });
-        st.once('end', () => { t = buf; });
-      }));
-      f.once('error', () => resolve(''));
-      f.once('end', () => resolve(t));
-    });
-    if (!temat.includes(token)) {
-      console.warn(`[kanarek] ${account.inbox}: uid=${uid} nie zawiera tokenu — NIE kasuję`);
-      return false;
-    }
-    await new Promise((resolve, reject) => {
-      imap.addFlags(uid, '\\Deleted', e => e ? reject(e) : resolve());
-    });
-    await new Promise((resolve) => { try { imap.expunge(() => resolve()); } catch (_) { resolve(); } });
-    console.log(`[kanarek] ${account.inbox}: skasowany z serwera (uid=${uid})`);
-    return true;
   } catch (e) {
     console.error(`[kanarek] ${account.inbox}: kasowanie nieudane:`, e.message);
     return false;
-  } finally {
-    try { if (imap) imap.end(); } catch (_) {}
   }
 }
 
@@ -2515,24 +2520,37 @@ async function pollAll() {
        poczta stawala ze WSZYSTKICH skrzynek, bez wyjatku i bez alertu.
        Teraz zawieszony cykl jest po czasie porzucany i zglaszany. */
     const trwa = Date.now() - (pollStartedAt || Date.now());
+    // Trwa odczyt nowej poczty jednej skrzynki (zgłoszenie IDLE) — pełny cykl
+    // rusza zaraz po nim, zamiast czekać na kolejny tick.
+    if (odczytWToku && trwa < LIMIT_ZAWIESZONEGO_CYKLU_MS) {
+      cyklCzeka = true;
+      console.log(`[inbox-poller] trwa odczyt nowej poczty (${Math.round(trwa / 1000)} s) — pełny cykl zaraz po nim`);
+      return;
+    }
     if (trwa < LIMIT_ZAWIESZONEGO_CYKLU_MS) {
       console.warn(`[inbox-poller] poprzedni cykl wciąż trwa (${Math.round(trwa / 1000)} s) — pomijam ten tick`);
       return;
     }
     const gdzie = etapCyklu || 'nieznany etap';
-    console.error(`[inbox-poller] poprzedni cykl wisi ${Math.round(trwa / 60000)} min (utknął na: ${gdzie}) — porzucam go i startuję nowy`);
+    const co = odczytWToku ? 'Odczyt nowej poczty' : 'Cykl pollera poczty';
+    console.error(`[inbox-poller] ${odczytWToku ? 'odczyt nowej poczty' : 'poprzedni cykl'} wisi ${Math.round(trwa / 60000)} min (utknął na: ${gdzie}) — porzucam go i startuję nowy`);
+    // Praca IMAP porzuconego cyklu (stała sesja skrzynki) przerwana od razu —
+    // inaczej nowy cykl czekałby za nią w kolejce tej skrzynki.
+    sesje.porzucZajete('poprzedni cykl porzucony');
     // Raz na 6 h: przy wolnym serwerze porzucenia idą seriami, a to ta sama awaria.
     if (Date.now() - _ostatniAlertPorzucenia > 6 * 60 * 60 * 1000) {
       _ostatniAlertPorzucenia = Date.now();
       await sendInboxAlert(
-        `⚠️ Cykl pollera poczty trwał ${Math.round(trwa / 60000)} min i został porzucony (utknął na: ${gdzie}).\n`
-        + 'Skrzynki dalej w kolejce czekały. Stary cykl kończy się na najbliższej skrzynce, nowy rusza od początku. '
+        `⚠️ ${co} trwał ${Math.round(trwa / 60000)} min i został porzucony (utknął na: ${gdzie}).\n`
+        + 'Skrzynki dalej w kolejce czekały. Praca na tej skrzynce została przerwana, nowy cykl rusza od początku. '
         + 'Najczęstsza przyczyna: serwer poczty odpowiada bardzo wolno. Kolejne porzucenia w ciągu 6 h bez wiadomości. Sprawdź: GET /poczta/zdrowie');
     }
   }
   const mojCykl = ++cyklWlasciciel;
   const porzucony = () => mojCykl !== cyklWlasciciel;
   pollInFlight = true;
+  odczytWToku = false;
+  cyklCzeka = false;
   pollStartedAt = Date.now();
   try {
   const wszystkieKonta = getAccounts();
@@ -2546,6 +2564,9 @@ async function pollAll() {
   ostatniaPauza = [...wstrzymane];
   if (wstrzymane.size) console.log(`[inbox-poller] pauza: bez logowania do ${ostatniaPauza.join(', ')}`);
   const accounts = wstrzymane.size ? wszystkieKonta.filter(a => !wstrzymane.has(a.inbox)) : wszystkieKonta;
+  // Stałe sesje skrzynek wstrzymanych albo usuniętych z IMAP_ACCOUNTS — zamknięte
+  // (services/imap-sesje.js), żeby nie trzymały połączenia z serwerem poczty.
+  sesje.zamknijPoza(accounts);
   pollCycleCount++;
   rozgrzewanie.zacznijCykl(pollCycleCount);
   const shouldRescan = pollCycleCount % RESCAN_EVERY_N_CYCLES === 0;
@@ -2631,9 +2652,113 @@ async function pollAll() {
       pollInFlight = false;
       pollStartedAt = null;
       etapCyklu = null;
+      poZwolnieniuBlokady();
     }
   }
 }
+
+/* ODCZYT PO ZGŁOSZENIU NOWEJ POCZTY (4.12.2026). Stała sesja skrzynki czeka
+ * w INBOX w trybie IDLE (services/imap-sesje.js); gdy serwer zgłosi nową
+ * wiadomość, czytamy samą tę skrzynkę: INBOX (processAccount — ten sam zapis,
+ * klasyfikacja i powiadomienia co w cyklu) i paczka Bell Outreach. Kilka
+ * zgłoszeń w ODCZYT_PO_POCZCIE_MS = jeden odczyt, a jedna skrzynka najwyżej
+ * raz na ODCZYT_SKRZYNKI_CO_MS. Odczyt dzieli z pełnym cyklem blokadę
+ * pollInFlight (nigdy dwa odczyty tego samego lastUid naraz): zgłoszenie
+ * w trakcie cyklu czeka do jego końca, a tick cyklu w trakcie odczytu rusza
+ * zaraz po nim. Pełny cykl co 5 min zostaje jako siatka bezpieczeństwa
+ * (Wysłane, rescan, alarmy, kanarki), tylko bez logowania — na tych samych
+ * sesjach. Licznik cykli i alarmy liczy wyłącznie pełny cykl. */
+const ODCZYT_PO_POCZCIE_MS = 20 * 1000;
+const ODCZYT_SKRZYNKI_CO_MS = 60 * 1000;
+const budzikiPoczty = new Map();       // inbox -> zaplanowany odczyt
+const ostatniOdczytSkrzynki = new Map(); // inbox -> kiedy ruszył ostatni odczyt po zgłoszeniu
+const czekajaNaOdczyt = new Set();     // zgłoszone, gdy trwał cykl albo inny odczyt
+let odczytWToku = false;
+let cyklCzeka = false;
+const odczytyPoPoczcie = { zgloszen: 0, odczytow: 0, odlozonych: 0, ostatni: null };
+
+function naNowaPoczte(inbox) {
+  if (isStopping || !inbox) return;
+  odczytyPoPoczcie.zgloszen++;
+  if (budzikiPoczty.has(inbox)) return;
+  const odOstatniego = Date.now() - (ostatniOdczytSkrzynki.get(inbox) || 0);
+  const za = Math.max(ODCZYT_PO_POCZCIE_MS, ODCZYT_SKRZYNKI_CO_MS - odOstatniego);
+  const budzik = setTimeout(() => {
+    budzikiPoczty.delete(inbox);
+    if (isStopping) return;
+    odczytNowejPoczty([inbox]).catch(e => console.error('[inbox-poller] odczyt nowej poczty nieudany:', e.message));
+  }, za);
+  if (budzik && typeof budzik.unref === 'function') budzik.unref();
+  budzikiPoczty.set(inbox, budzik);
+}
+
+async function odczytNowejPoczty(inboxy) {
+  const lista = [...new Set((inboxy || []).filter(Boolean))];
+  if (!lista.length) return { ok: true, przeczytane: [] };
+  if (pollInFlight) {
+    for (const inbox of lista) czekajaNaOdczyt.add(inbox);
+    odczytyPoPoczcie.odlozonych++;
+    return { ok: true, odlozone: lista };
+  }
+  const mojOdczyt = ++cyklWlasciciel;
+  const porzucony = () => mojOdczyt !== cyklWlasciciel;
+  pollInFlight = true;
+  odczytWToku = true;
+  pollStartedAt = Date.now();
+  const przeczytane = [];
+  try {
+    const wybrane = getAccounts().filter(a => lista.includes(a.inbox));
+    const wstrzymane = wybrane.length ? await pocztaPauza.wstrzymane(prisma, wybrane) : new Set();
+    for (const account of wybrane) {
+      if (porzucony()) return { ok: false, porzucony: true, przeczytane };
+      // Pauza przyszła między zgłoszeniem a odczytem — bez logowania, sesja zamknięta.
+      if (wstrzymane.has(account.inbox)) { sesje.zamknij(account.inbox); continue; }
+      ostatniOdczytSkrzynki.set(account.inbox, Date.now());
+      etapCyklu = `${account.inbox}: INBOX (nowa poczta)`;
+      const wynik = await processAccount(account);
+      przeczytane.push(account.inbox);
+      if (wynik && !wynik.ok) console.warn(`[inbox-poller] odczyt nowej poczty ${account.inbox} nieudany: ${wynik.blad}`);
+    }
+    if (porzucony()) return { ok: false, porzucony: true, przeczytane };
+    if (przeczytane.length) {
+      etapCyklu = 'po nowej poczcie (Bell Outreach)';
+      try {
+        const r = await bellOutreach.wyslijKolejke(prisma);
+        if (r && (r.wyslano || r.pominiete)) console.log(`[bell-outreach] po nowej poczcie: wysłano=${r.wyslano || 0} pominięte=${r.pominiete || 0}`);
+      } catch (e) { console.error('[bell-outreach] wysyłka po nowej poczcie nieudana:', e.message); }
+      odczytyPoPoczcie.odczytow++;
+      odczytyPoPoczcie.ostatni = { skrzynki: przeczytane, kiedy: new Date().toISOString() };
+    }
+    return { ok: true, przeczytane };
+  } finally {
+    if (!porzucony()) {
+      pollInFlight = false;
+      odczytWToku = false;
+      pollStartedAt = null;
+      etapCyklu = null;
+      poZwolnieniuBlokady();
+    }
+  }
+}
+
+/* Po zwolnieniu blokady: najpierw pełny cykl, który czekał (czyta wszystkie
+ * skrzynki, więc odłożone odczyty są wtedy zbędne), inaczej odłożone odczyty.
+ * Po stopPolling obie kolejki są puste, a nowe zgłoszenia IDLE są pomijane. */
+function poZwolnieniuBlokady() {
+  if (cyklCzeka) {
+    cyklCzeka = false;
+    czekajaNaOdczyt.clear();
+    Promise.resolve().then(() => pollAll()).catch(e => console.error('[inbox-poller] poll error:', e.message));
+    return;
+  }
+  if (czekajaNaOdczyt.size) {
+    const lista = [...czekajaNaOdczyt];
+    czekajaNaOdczyt.clear();
+    Promise.resolve().then(() => odczytNowejPoczty(lista)).catch(e => console.error('[inbox-poller] odczyt nowej poczty nieudany:', e.message));
+  }
+}
+
+sesje.ustaw({ naNowaPoczte });
 
 function startPolling() {
   console.log(`[inbox-poller] Starting, interval=${POLL_INTERVAL_MS / 1000}s`);
@@ -2657,6 +2782,12 @@ function stopPolling() {
   isStopping = true;
   if (pollStartTimeout) { clearTimeout(pollStartTimeout); pollStartTimeout = null; }
   if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+  for (const budzik of budzikiPoczty.values()) clearTimeout(budzik);
+  budzikiPoczty.clear();
+  czekajaNaOdczyt.clear();
+  cyklCzeka = false;
+  // Stałe sesje: LOGOUT każdej skrzynki (zamknięcie serwera, SIGTERM).
+  sesje.zamknijWszystkie();
   console.log('[inbox-poller] Stopped');
 }
 
@@ -2669,153 +2800,149 @@ async function rescanInboxSince(inbox, daysBack = 3) {
   const account = accounts.find(a => a.inbox === inbox);
   if (!account) throw new Error(`inbox "${inbox}" not in IMAP_ACCOUNTS`);
   const since = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
-  let imap;
   let added = 0;
   let dedupedExisting = 0;
   let dateUpdated = 0;
   let filteredOut = 0;
-  try {
-    // Limity czasu jak w processAccount (rescan godzinny idzie W cyklu pollera).
-    imap = await polaczZLimitem(account, 60000, `${inbox}: połączenie IMAP (rescan)`);
-    // Rozgrzewanie (Instantly) odcinamy już w SEARCH po temacie — rescan co
-    // godzinę nie ściąga ich treści; te ze znacznikiem tylko w treści i tak
-    // odpadną niżej po fladze.
-    const mails = await zTimeoutem(fetchMailsSince(imap, since, 'INBOX', rozgrzewanie.kryteriaBezRozgrzewania()), IMAP_LIMIT_CYKLU_MS, `${inbox}: rescan INBOX`);
-    console.log(`[inbox-rescan] ${inbox}: fetched ${mails.length} mails since ${since.toISOString().slice(0,10)}`);
-    /* WYŚCIG Z ŻYWYM POLLEREM (14.10.2026): rescan po dacie zapisuje mail
-     * „na sucho" (bez klasyfikacji, załączników i Telegrama). Jeśli złapie
-     * ŚWIEŻY mail o UID powyżej lastUid, zanim żywy poller go przeczyta,
-     * ten uzna go za duplikat i powiadomienie przepada. Świeże maile z
-     * UID > lastUid zostawiamy żywemu pollerowi. */
-    const stanUid = await prisma.imapState.findUnique({ where: { inbox }, select: { lastUid: true } }).catch(() => null);
-    const lastUidZywego = stanUid ? stanUid.lastUid : 0;
-    let maxUid = 0;
-    let zostawioneZywemu = 0;
-    let pominieteRozgrzewanie = 0;
-    for (const mail of mails) {
-      try {
-        // UID > lastUid należy do żywego pollera — NIE podbijamy po nim lastUid,
-        // bo wtedy żywy poller nigdy by go nie pobrał (stracony bez śladu).
-        if (mail.uid > lastUidZywego) { zostawioneZywemu++; continue; }
-        if (mail.uid > maxUid) maxUid = mail.uid;
-        // Rozgrzewanie (Instantly) — nigdy nie trafia do CRM, także rescanem
-        // (inaczej godzinny rescan dopisywałby je „na sucho" co godzinę).
-        if (mail.rozgrzewanie) { rozgrzewanie.policzPominiety('rescan'); pominieteRozgrzewanie++; continue; }
-        if (!mail.fromEmail) continue;
-        // Ta sama ulga co w pollerze — inaczej rescan nie odzyskałby maili,
-        // które twardy filtr wyrzucił omylnie (po to się go uruchamia).
-        if (await czyOdrzucicTwardo(mail, inbox, powodOdrzucenia(mail, inbox))) { await kolejkujDoBell(mail, account, { zrodlo: 'rescan-filtr', tylko: ['odbicie', 'autoresponder'] }); filteredOut++; continue; }
-        if (bounceFilter(mail)) { await kolejkujDoBell(mail, account, { zrodlo: 'rescan-filtr', tylko: ['odbicie', 'autoresponder'] }); filteredOut++; continue; }
-        // Te same filtry co główny poller — wcześniej rescan pomijał
-        // newsletterFilter i decyzje AI (SPAM/AUTO_REPLY nie są w Email,
-        // więc dedup ich nie łapał) → odfiltrowany spam wracał co godzinę.
-        if (newsletterFilter(mail)) { filteredOut++; continue; }
-        if (mail.messageId) {
-          const skipped = await prisma.emailSkip.findUnique({ where: { messageId: mail.messageId } }).catch(() => null);
-          /* Stare decyzje MODELU (reason 'ai:SPAM' / 'ai:AUTO_REPLY') NIE
-           * blokują już rescanu. To one zjadły pocztę michal@ na 20 dni,
-           * a EmailSkip czynił stratę nieodwracalną — rescan sam siebie
-           * odcinał od maili, które miał ratować. Decyzje deterministyczne
-           * (bounce, newsletter) nadal blokują: tam nie ma pomyłki ocennej. */
-          const zDecyzjiModelu = skipped && String(skipped.reason || '').startsWith('ai:');
-          /* Stary ślad z reguły OMYLNEJ też nie blokuje rescanu — jeżeli mail
-             dotarł aż tutaj, to znaczy, że filtr przepuścił go wyżej (nadawca
-             znany), więc dawne odrzucenie było właśnie tym błędem, po który
-             uruchamia się rescan. Maile sofarma.pt z 10-11.09 wracają tą drogą. */
-          const zOmylnejReguly = skipped && czyOmylnaRegula(skipped.reason);
-          const doCofniecia = zDecyzjiModelu || zOmylnejReguly;
-          if (skipped && !doCofniecia) { filteredOut++; continue; }
-          if (doCofniecia) {
-            await prisma.emailSkip.delete({ where: { messageId: mail.messageId } }).catch(() => {});
-            console.log(`[rescan] ${inbox}: cofam stare odrzucenie (${skipped.reason}) dla ${mail.fromEmail}`);
-          }
+  // Limity czasu jak w processAccount (rescan godzinny idzie W cyklu pollera).
+  // Rozgrzewanie (Instantly) odcinamy już w SEARCH po temacie — rescan co
+  // godzinę nie ściąga ich treści; te ze znacznikiem tylko w treści i tak
+  // odpadną niżej po fladze. Odczyt idzie stałą sesją skrzynki
+  // (services/imap-sesje.js, 4.12.2026) — bez osobnego logowania; zapis do
+  // bazy już poza sesją, więc nie blokuje jej innym pracom.
+  const mails = await sesje.uzyj(account, {
+    opisPolaczenia: `${inbox}: połączenie IMAP (rescan)`,
+    opisPracy: `${inbox}: rescan INBOX`,
+    limitPracyMs: IMAP_LIMIT_PRACY_MS,
+  }, imap => zTimeoutem(fetchMailsSince(imap, since, 'INBOX', rozgrzewanie.kryteriaBezRozgrzewania()), IMAP_LIMIT_CYKLU_MS, `${inbox}: rescan INBOX`));
+  console.log(`[inbox-rescan] ${inbox}: fetched ${mails.length} mails since ${since.toISOString().slice(0,10)}`);
+  /* WYŚCIG Z ŻYWYM POLLEREM (14.10.2026): rescan po dacie zapisuje mail
+   * „na sucho" (bez klasyfikacji, załączników i Telegrama). Jeśli złapie
+   * ŚWIEŻY mail o UID powyżej lastUid, zanim żywy poller go przeczyta,
+   * ten uzna go za duplikat i powiadomienie przepada. Świeże maile z
+   * UID > lastUid zostawiamy żywemu pollerowi. */
+  const stanUid = await prisma.imapState.findUnique({ where: { inbox }, select: { lastUid: true } }).catch(() => null);
+  const lastUidZywego = stanUid ? stanUid.lastUid : 0;
+  let maxUid = 0;
+  let zostawioneZywemu = 0;
+  let pominieteRozgrzewanie = 0;
+  for (const mail of mails) {
+    try {
+      // UID > lastUid należy do żywego pollera — NIE podbijamy po nim lastUid,
+      // bo wtedy żywy poller nigdy by go nie pobrał (stracony bez śladu).
+      if (mail.uid > lastUidZywego) { zostawioneZywemu++; continue; }
+      if (mail.uid > maxUid) maxUid = mail.uid;
+      // Rozgrzewanie (Instantly) — nigdy nie trafia do CRM, także rescanem
+      // (inaczej godzinny rescan dopisywałby je „na sucho" co godzinę).
+      if (mail.rozgrzewanie) { rozgrzewanie.policzPominiety('rescan'); pominieteRozgrzewanie++; continue; }
+      if (!mail.fromEmail) continue;
+      // Ta sama ulga co w pollerze — inaczej rescan nie odzyskałby maili,
+      // które twardy filtr wyrzucił omylnie (po to się go uruchamia).
+      if (await czyOdrzucicTwardo(mail, inbox, powodOdrzucenia(mail, inbox))) { await kolejkujDoBell(mail, account, { zrodlo: 'rescan-filtr', tylko: ['odbicie', 'autoresponder'] }); filteredOut++; continue; }
+      if (bounceFilter(mail)) { await kolejkujDoBell(mail, account, { zrodlo: 'rescan-filtr', tylko: ['odbicie', 'autoresponder'] }); filteredOut++; continue; }
+      // Te same filtry co główny poller — wcześniej rescan pomijał
+      // newsletterFilter i decyzje AI (SPAM/AUTO_REPLY nie są w Email,
+      // więc dedup ich nie łapał) → odfiltrowany spam wracał co godzinę.
+      if (newsletterFilter(mail)) { filteredOut++; continue; }
+      if (mail.messageId) {
+        const skipped = await prisma.emailSkip.findUnique({ where: { messageId: mail.messageId } }).catch(() => null);
+        /* Stare decyzje MODELU (reason 'ai:SPAM' / 'ai:AUTO_REPLY') NIE
+         * blokują już rescanu. To one zjadły pocztę michal@ na 20 dni,
+         * a EmailSkip czynił stratę nieodwracalną — rescan sam siebie
+         * odcinał od maili, które miał ratować. Decyzje deterministyczne
+         * (bounce, newsletter) nadal blokują: tam nie ma pomyłki ocennej. */
+        const zDecyzjiModelu = skipped && String(skipped.reason || '').startsWith('ai:');
+        /* Stary ślad z reguły OMYLNEJ też nie blokuje rescanu — jeżeli mail
+           dotarł aż tutaj, to znaczy, że filtr przepuścił go wyżej (nadawca
+           znany), więc dawne odrzucenie było właśnie tym błędem, po który
+           uruchamia się rescan. Maile sofarma.pt z 10-11.09 wracają tą drogą. */
+        const zOmylnejReguly = skipped && czyOmylnaRegula(skipped.reason);
+        const doCofniecia = zDecyzjiModelu || zOmylnejReguly;
+        if (skipped && !doCofniecia) { filteredOut++; continue; }
+        if (doCofniecia) {
+          await prisma.emailSkip.delete({ where: { messageId: mail.messageId } }).catch(() => {});
+          console.log(`[rescan] ${inbox}: cofam stare odrzucenie (${skipped.reason}) dla ${mail.fromEmail}`);
         }
+      }
 
-        // Dedup po messageId — JEZELI istnieje, to sprawdz czy createdAt
-        // wymaga update'u na podstawie maila headera (poprzednie rescany
-        // tworzyly z createdAt=NOW() i miesaly chronologia).
-        if (mail.messageId) {
-          const existing = await prisma.email.findFirst({
-            where: { messageId: mail.messageId },
-            select: { id: true, createdAt: true, bodyFull: true },
-          });
-          if (existing) {
-            const updateData = {};
-            // Update createdAt jak mail.date jest valid i rozni sie > 1h od istniejacego
-            if (mail.date instanceof Date && !isNaN(mail.date.getTime())) {
-              const diff = Math.abs(existing.createdAt.getTime() - mail.date.getTime());
-              if (diff > 60 * 60 * 1000) updateData.createdAt = mail.date;
-            }
-            // Update body jak istniejacy jest pusty a mamy tresc
-            if ((!existing.bodyFull || existing.bodyFull.length < 5) && mail.body && mail.body.length > 5) {
-              updateData.bodyFull = mail.body.slice(0, 2000);
-              updateData.bodyPreview = mail.body.slice(0, 300);
-            }
-            if (Object.keys(updateData).length) {
-              await prisma.email.update({ where: { id: existing.id }, data: updateData });
-              if (updateData.createdAt) dateUpdated++;
-            }
-            dedupedExisting++;
-            continue;
+      // Dedup po messageId — JEZELI istnieje, to sprawdz czy createdAt
+      // wymaga update'u na podstawie maila headera (poprzednie rescany
+      // tworzyly z createdAt=NOW() i miesaly chronologia).
+      if (mail.messageId) {
+        const existing = await prisma.email.findFirst({
+          where: { messageId: mail.messageId },
+          select: { id: true, createdAt: true, bodyFull: true },
+        });
+        if (existing) {
+          const updateData = {};
+          // Update createdAt jak mail.date jest valid i rozni sie > 1h od istniejacego
+          if (mail.date instanceof Date && !isNaN(mail.date.getTime())) {
+            const diff = Math.abs(existing.createdAt.getTime() - mail.date.getTime());
+            if (diff > 60 * 60 * 1000) updateData.createdAt = mail.date;
           }
+          // Update body jak istniejacy jest pusty a mamy tresc
+          if ((!existing.bodyFull || existing.bodyFull.length < 5) && mail.body && mail.body.length > 5) {
+            updateData.bodyFull = mail.body.slice(0, 2000);
+            updateData.bodyPreview = mail.body.slice(0, 300);
+          }
+          if (Object.keys(updateData).length) {
+            await prisma.email.update({ where: { id: existing.id }, data: updateData });
+            if (updateData.createdAt) dateUpdated++;
+          }
+          dedupedExisting++;
+          continue;
         }
-
-        // Link contractor po fromEmail
-        let contractorId = null;
-        const contractor = await prisma.contractor.findFirst({
-          where: { email: { contains: mail.fromEmail, mode: 'insensitive' } },
-        }).catch(() => null);
-        if (contractor) contractorId = contractor.id;
-
-        const zapisanyRescan = await prisma.email.create({
-          data: {
-            direction: 'INBOUND',
-            inbox,
-            fromEmail: mail.fromEmail,
-            fromName: mail.fromName || null,
-            toEmail: mail.toEmail || `${inbox}@surfstickbell.com`,
-            subject: mail.subject || null,
-            bodyPreview: (mail.body || '').slice(0, 300),
-            bodyFull: (mail.body || '').slice(0, 2000),
-            messageId: mail.messageId || null,
-            inReplyTo: mail.inReplyTo || null,
-            references: mail.references || null,
-            contractorId,
-            // PGF Master Data: tag 'pgf' + jako przeczytane (jak w głównym pollerze).
-            ...(isPgfMail(mail) ? { tags: ['pgf', 'SUPPLIER'], isRead: true } : {}),
-            // Daty: jak header ma valid date, uzyj. Inaczej Prisma default = NOW()
-            ...(mail.date instanceof Date && !isNaN(mail.date.getTime()) ? { createdAt: mail.date } : {}),
-          },
-        });
-        added++;
-        await kolejkujDoBell(mail, account, { emailId: zapisanyRescan.id, zrodlo: 'rescan' });
-      } catch (mailErr) {
-        console.error(`[inbox-rescan] ${inbox}: mail error uid=${mail.uid}:`, mailErr.message);
       }
+
+      // Link contractor po fromEmail
+      let contractorId = null;
+      const contractor = await prisma.contractor.findFirst({
+        where: { email: { contains: mail.fromEmail, mode: 'insensitive' } },
+      }).catch(() => null);
+      if (contractor) contractorId = contractor.id;
+
+      const zapisanyRescan = await prisma.email.create({
+        data: {
+          direction: 'INBOUND',
+          inbox,
+          fromEmail: mail.fromEmail,
+          fromName: mail.fromName || null,
+          toEmail: mail.toEmail || `${inbox}@surfstickbell.com`,
+          subject: mail.subject || null,
+          bodyPreview: (mail.body || '').slice(0, 300),
+          bodyFull: (mail.body || '').slice(0, 2000),
+          messageId: mail.messageId || null,
+          inReplyTo: mail.inReplyTo || null,
+          references: mail.references || null,
+          contractorId,
+          // PGF Master Data: tag 'pgf' + jako przeczytane (jak w głównym pollerze).
+          ...(isPgfMail(mail) ? { tags: ['pgf', 'SUPPLIER'], isRead: true } : {}),
+          // Daty: jak header ma valid date, uzyj. Inaczej Prisma default = NOW()
+          ...(mail.date instanceof Date && !isNaN(mail.date.getTime()) ? { createdAt: mail.date } : {}),
+        },
+      });
+      added++;
+      await kolejkujDoBell(mail, account, { emailId: zapisanyRescan.id, zrodlo: 'rescan' });
+    } catch (mailErr) {
+      console.error(`[inbox-rescan] ${inbox}: mail error uid=${mail.uid}:`, mailErr.message);
     }
-    // Update lastUid jeśli aktualny wyższy.
-    if (maxUid > 0) {
-      const state = await prisma.imapState.findUnique({ where: { inbox } });
-      if (!state || maxUid > state.lastUid) {
-        await prisma.imapState.upsert({
-          where: { inbox },
-          update: { lastUid: maxUid },
-          create: { inbox, lastUid: maxUid },
-        });
-        console.log(`[inbox-rescan] ${inbox}: bumped lastUid → ${maxUid}`);
-      }
-    }
-    // Poza cyklem pollera (rescan ręczny / samoleczenie) liczba idzie tu,
-    // w cyklu — do zbiorczej linii [rozgrzewanie]. Same liczby.
-    if (pominieteRozgrzewanie && !rozgrzewanie.cyklTrwa()) console.log(`[rozgrzewanie] rescan ${inbox}: pominięto ${pominieteRozgrzewanie}`);
-    return { ok: true, inbox, sinceDate: since.toISOString(), totalFetched: mails.length, added, dedupedExisting, dateUpdated, filteredOut, rozgrzewanie: pominieteRozgrzewanie };
-  } catch (e) {
-    zamknijImap(imap, /przekroczono/.test(e.message));
-    imap = null;
-    throw e;
-  } finally {
-    if (imap) try { imap.end(); } catch (_) {}
   }
+  // Update lastUid jeśli aktualny wyższy.
+  if (maxUid > 0) {
+    const state = await prisma.imapState.findUnique({ where: { inbox } });
+    if (!state || maxUid > state.lastUid) {
+      await prisma.imapState.upsert({
+        where: { inbox },
+        update: { lastUid: maxUid },
+        create: { inbox, lastUid: maxUid },
+      });
+      console.log(`[inbox-rescan] ${inbox}: bumped lastUid → ${maxUid}`);
+    }
+  }
+  // Poza cyklem pollera (rescan ręczny / samoleczenie) liczba idzie tu,
+  // w cyklu — do zbiorczej linii [rozgrzewanie]. Same liczby.
+  if (pominieteRozgrzewanie && !rozgrzewanie.cyklTrwa()) console.log(`[rozgrzewanie] rescan ${inbox}: pominięto ${pominieteRozgrzewanie}`);
+  return { ok: true, inbox, sinceDate: since.toISOString(), totalFetched: mails.length, added, dedupedExisting, dateUpdated, filteredOut, rozgrzewanie: pominieteRozgrzewanie };
 }
 
 // Diagnostyka pokrycia — dla każdej skrzynki: ile maili w INBOX na IMAP
@@ -3000,4 +3127,4 @@ async function rescanSentSince(inbox, daysBack = 30) {
 module.exports = { pollAll, stopPolling, rescanInboxSince, rescanSentSince, getCoverageStats, wykryjWypis, odpowiedzNaNaszMail, newsletterFilter, czescWlasnaMaila,
   stanPollera,
   // Tylko do testów (test/rozgrzewanie.test.js) — ścieżki czytania poczty.
-  _test: { processAccount, processSentItems, stanCyklu: () => ({ pollInFlight, cyklWlasciciel, etapCyklu }) } };
+  _test: { processAccount, processSentItems, odczytNowejPoczty, naNowaPoczte, stanCyklu: () => ({ pollInFlight, cyklWlasciciel, etapCyklu, odczytWToku, cyklCzeka }) } };

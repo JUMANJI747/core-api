@@ -44,7 +44,9 @@ function awariaSerwera(blad) {
   // Nasze własne komunikaty bywają bez polskich znaków („polaczenie IMAP
   // zakonczone przed gotowoscia") — 4.11.2026 przez brak `[nń]` szły jako
   // „inny" błąd i obok alarmu o serwerze leciały alarmy o pojedynczych skrzynkach.
-  return /przekroczono|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|socket|zamkni[eę]te przed gotowo|zako[nń]czone przed gotowo|\bUNAVAILABLE\b|temporar/i.test(String(blad || ''));
+  // „zerwane w trakcie" (4.12.2026): stała sesja (services/imap-sesje.js),
+  // którą serwer zamknął w połowie pracy.
+  return /przekroczono|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|socket|zamkni[eę]te przed gotowo|zako[nń]czone przed gotowo|zerwane w trakcie|\bUNAVAILABLE\b|temporar/i.test(String(blad || ''));
 }
 const ZLE_LOGOWANIE = /AUTHENTICATIONFAILED|AUTHORIZATIONFAILED|authentication failed|invalid credentials|bad credentials|login failed|LOGIN (failed|denied|incorrect)|incorrect (password|username)|nieprawid[łl]owe (has[łl]o|dane logowania)/i;
 
